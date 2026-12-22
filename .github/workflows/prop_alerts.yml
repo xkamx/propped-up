@@ -1,0 +1,58 @@
+name: Compounding Prop Alerts
+
+on:
+  schedule:
+    # Runs at :02, :17, :32, :47 from 10:02 AM to 10:47 PM ET (auto-handles EST/EDT)
+    - cron: "2-59/15 10-22 * * *"
+      timezone: "America/New_York"
+  workflow_dispatch:
+    inputs:
+      send_test_notification:
+        description: "Send a test notification to your phone right now"
+        type: boolean
+        default: false
+      force_run_now:
+        description: "Run a live scan immediately (ignores quiet hours & ALERTS_ENABLED)"
+        type: boolean
+        default: false
+
+jobs:
+  scan:
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.ALERTS_ENABLED != 'false' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Restore state & 12h NBA stats cache
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: prop-alerts-state-${{ github.run_id }}
+          restore-keys: |
+            prop-alerts-state-
+
+      - name: Run Compounding Prop Scanner
+        env:
+          PROPLINE_API_KEY: ${{ secrets.PROPLINE_API_KEY }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          ALERTS_ENABLED: ${{ vars.ALERTS_ENABLED }}
+          ACTIVE_BANKROLL: ${{ vars.ACTIVE_BANKROLL }}
+          TEST_PING: ${{ inputs.send_test_notification }}
+          FORCE_RUN: ${{ inputs.force_run_now }}
+        run: python scanner.py
+
+      - name: Save state & 12h NBA stats cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: prop-alerts-state-${{ github.run_id }}
