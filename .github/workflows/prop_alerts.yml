@@ -3,7 +3,7 @@ name: Compounding Prop Alerts
 on:
   schedule:
     # Runs at :02, :17, :32, :47 from 10:02 AM to 10:47 PM ET (auto-handles EST/EDT)
-    - cron: "2-59/15 10-22 * * *"
+    - cron: "2,17,32,47 10-22 * * *"
       timezone: "America/New_York"
   workflow_dispatch:
     inputs:
