@@ -10,10 +10,11 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-from modules.correlation_lock import CorrelationLockEngine
+from modules.correlation_lock import CorrelationLockEngine, parse_matchup_teams
 from modules.gamelogs import GameLogEngine
 from modules.injury_vacuum import (
     InjuryVacuumEngine,
+    normalize_nfl_team,
     normalize_team as normalize_nba_team,
 )
 from modules.matchup_rest import MatchupRestEngine, normalize_nhl_team
@@ -40,29 +41,31 @@ SHARP_BOOKS = {
     "lowvig",
     "bookmaker",
 }
-MIN_ODDS = -120               # Hard Compounding vig cap
-MAX_ODDS = 140                # Target odds ceiling
-MIN_CONSENSUS_BOOKS = 4       # Minimum other two-way books required for fair odds
-MIN_EV_DEFAULT = 3.0          # Minimum +EV% for FanDuel (all sports) & DK NFL/NHL
-MIN_EV_DK_NBA = 2.0           # Lower DK NBA threshold for free 1st-half Early Exit
-MIN_NBA_FTA_PER_GAME = 2.0    # FTr guardrail: block NBA Points Overs below 2.0 FTA/g
-LOW_FTR_OVERRIDE_EV = 7.0     # Only pass <2.0 FTA/g Points Over if massively mispriced
-MAX_HOURS_AHEAD = 36          # Ignore games starting more than 36 hours out
-ACTIVE_START_HOUR_ET = 10     # 10:00 AM ET
-ACTIVE_END_HOUR_ET = 23       # 11:00 PM ET (stops before 11:00 PM)
-DEDUPE_HOURS = 12             # Suppress repeat alerts for 12h unless EV jumps +1.5% or tier upgrades
-MAX_ALERTS_PER_RUN = 5        # Prevent phone spam on big news drops
-NBA_STATS_TTL_HOURS = 12      # Refresh ESPN NBA FTA/FTr cache every 12 hours
-NHL_ROSTER_TTL_HOURS = 24     # Cache NHL team rosters for player->team matching
-MIN_V2_SCORE_NOTIFY = 45      # Suppress heavily penalized structural traps silently
+MIN_ODDS = -120                  # Hard Compounding vig cap
+MAX_ODDS = 140                   # Target odds ceiling
+MIN_CONSENSUS_BOOKS = 4          # Minimum other two-way books required for fair odds
+MIN_EV_DEFAULT = 3.0             # Minimum +EV% for FanDuel (all sports) & DK NFL/NHL
+MIN_EV_DK_NBA = 2.0              # Lower DK NBA threshold for free 1st-half Early Exit
+MIN_NBA_FTA_PER_GAME = 2.0       # FTr guardrail: block NBA Points Overs below 2.0 FTA/g
+LOW_FTR_OVERRIDE_EV = 7.0        # Only pass <2.0 FTA/g Points Over if massively mispriced
+MAX_HOURS_AHEAD = 36             # Ignore games starting more than 36 hours out
+ACTIVE_START_HOUR_ET = 10        # 10:00 AM ET
+ACTIVE_END_HOUR_ET = 23          # 11:00 PM ET (stops before 11:00 PM)
+DEDUPE_HOURS = 12                # Suppress repeat alerts for 12h unless EV jumps +1.5% or tier upgrades
+MAX_ALERTS_PER_RUN = 5           # Prevent phone spam on big news drops
+NBA_STATS_TTL_HOURS = 12         # Refresh ESPN NBA FTA/FTr cache every 12 hours
+NHL_ROSTER_TTL_HOURS = 24        # Cache NHL team rosters for player->team matching
+MIN_V2_SCORE_NOTIFY = 45         # Suppress heavily penalized structural traps silently
+WATCHDOG_STEAM_PROB_DIFF = 0.045 # Alert if locked ticket sharp fair shifts >= 4.5% (~18-22 cents)
 
 STATE_DIR = Path(os.environ.get("SCANNER_CACHE_DIR", "state"))
 STATE_FILE = STATE_DIR / "sent_alerts.json"
+WATCHDOG_STATE_FILE = STATE_DIR / "watchdog_state.json"
 NBA_STATS_CACHE = STATE_DIR / "nba_stats_cache.json"
 NHL_ROSTER_CACHE = STATE_DIR / "nhl_rosters_cache.json"
 
 BASE_URL = "https://api.prop-line.com/v1"
-ESPN_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; CompoundingScannerV2/2.0)"}
+ESPN_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; CompoundingScannerV25/2.5)"}
 
 ESPN_INJURY_URLS = {
     "basketball_nba": "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries",
@@ -88,7 +91,7 @@ SPORTS_CONFIG = {
             "player_rebounds_assists",
             "player_threes",
         ],
-        "max_spread": 10.0,  # Blowout filter: skip NBA props on 10+ pt spreads
+        "max_spread": 10.0,  # Direction-aware: blocks Overs on 10+ spreads, boosts Unders
     },
     "football_nfl": {
         "label": "NFL",
@@ -130,6 +133,23 @@ MARKET_LABELS = {
     "goalie_saves": "Saves",
 }
 
+NOTE_TO_MARKET_PATTERNS = [
+    (r"\bpra\b|\bp\+r\+a\b", "player_points_rebounds_assists"),
+    (r"\bp\+r\b|\bpts\+reb\b", "player_points_rebounds"),
+    (r"\bp\+a\b|\bpts\+ast\b", "player_points_assists"),
+    (r"\br\+a\b|\breb\+ast\b", "player_rebounds_assists"),
+    (r"\b3pm\b|\bthrees\b|\b3pt\b", "player_threes"),
+    (r"\bast\b|\bassists?\b", "player_assists"),
+    (r"\breb\b|\brebounds?\b", "player_rebounds"),
+    (r"\bpts\b|\bpoints?\b", "player_points"),
+    (r"\brec\s*yds\b|\breceiving\s*yards?\b", "player_reception_yds"),
+    (r"\brec\b|\breceptions?\b", "player_receptions"),
+    (r"\brush\s*yds\b|\brushing\s*yards?\b", "player_rush_yds"),
+    (r"\bpass\s*yds\b|\bpassing\s*yards?\b", "player_pass_yds"),
+    (r"\bsaves?\b", "goalie_saves"),
+    (r"\bsog\b|\bshots?\b", "player_shots_on_goal"),
+]
+
 TIER_RANK = {"ORANGE": 1, "YELLOW": 2, "GREEN": 3}
 
 
@@ -137,15 +157,29 @@ TIER_RANK = {"ORANGE": 1, "YELLOW": 2, "GREEN": 3}
 # NAME & TEAM NORMALIZATION
 # ==============================================================================
 def normalize_name(name: str) -> str:
+    """Unified hyphen-safe normalization identical across scanner.py and all V2.5 modules."""
     if not name:
         return ""
     s = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii")
     s = s.lower().replace(".", "").replace("'", "").replace("-", " ")
-    tokens = [t for t in re.split(r"\s+", s.strip()) if t]
+    s = re.sub(r"[^a-z0-9\s]", "", s)
+    tokens = [t for t in s.split() if t]
     suffixes = {"jr", "sr", "ii", "iii", "iv", "v"}
     while len(tokens) > 2 and tokens[-1] in suffixes:
         tokens.pop()
     return " ".join(tokens)
+
+
+def canonical_team(team_raw: str, v2_sport: str) -> str:
+    """Convert any full team name or abbreviation to canonical 3-letter code."""
+    s = (v2_sport or "").lower().strip()
+    if s == "nba":
+        return normalize_nba_team(team_raw)
+    if s == "nfl":
+        return normalize_nfl_team(team_raw)
+    if s == "nhl":
+        return normalize_nhl_team(team_raw)
+    return (team_raw or "").strip().upper()
 
 
 def normalize_team_key(team_name: str) -> str:
@@ -309,7 +343,7 @@ def fetch_espn_injuries(sport_key: str) -> tuple[bool, dict, dict]:
             p_norm = normalize_name(full_name)
             by_player[p_norm] = {
                 "name": full_name,
-                "team": team_name,
+                "team": t_abbr or team_name,
                 "severity": severity,
                 "status": status,
                 "body_part": body_part,
@@ -459,10 +493,10 @@ def load_nba_ftr_stats() -> tuple[bool, dict]:
 
 
 # ==============================================================================
-# V2 HELPER: PLAYER -> (TEAM, OPPONENT, IS_HOME) RESOLVER
+# V2.5 HELPER: PLAYER -> (TEAM, OPPONENT, IS_HOME) RESOLVER (NBA, NFL, NHL)
 # ==============================================================================
 class PlayerTeamResolver:
-    """Resolves which side of away@home a candidate player plays for (NBA & NHL)."""
+    """Resolves which side of away@home a candidate player plays for across NBA, NFL, and NHL."""
 
     def __init__(self, vacuum_eng: InjuryVacuumEngine) -> None:
         self.vacuum_eng = vacuum_eng
@@ -515,6 +549,29 @@ class PlayerTeamResolver:
             self._nhl_dirty = True
         return norms
 
+    def _match_from_sets(
+        self,
+        p_norm: str,
+        away_abbr: str,
+        home_abbr: str,
+        away_norms: set[str],
+        home_norms: set[str],
+    ) -> tuple[str, str, bool | None]:
+        if p_norm in away_norms and p_norm not in home_norms:
+            return away_abbr, home_abbr, False
+        if p_norm in home_norms and p_norm not in away_norms:
+            return home_abbr, away_abbr, True
+
+        last_tok = p_norm.split()[-1] if p_norm else ""
+        if last_tok:
+            in_away = any(n.split()[-1] == last_tok for n in away_norms if n)
+            in_home = any(n.split()[-1] == last_tok for n in home_norms if n)
+            if in_away and not in_home:
+                return away_abbr, home_abbr, False
+            if in_home and not in_away:
+                return home_abbr, away_abbr, True
+        return "", "", None
+
     def resolve(
         self,
         v2_sport: str,
@@ -530,16 +587,13 @@ class PlayerTeamResolver:
             away_abbr = normalize_nba_team(away_team)
             home_abbr = normalize_nba_team(home_team)
             profiles = self.vacuum_eng._ensure_team_profiles()
-
             away_norms = {p["norm"] for p in profiles.get(away_abbr, [])}
             home_norms = {p["norm"] for p in profiles.get(home_abbr, [])}
 
-            if p_norm in away_norms and p_norm not in home_norms:
-                return away_abbr, home_abbr, False
-            if p_norm in home_norms and p_norm not in away_norms:
-                return home_abbr, away_abbr, True
+            res = self._match_from_sets(p_norm, away_abbr, home_abbr, away_norms, home_norms)
+            if res[0]:
+                return res
 
-            # Fallback to injury feed team string if player was low-MPG/new
             p_inj = inj_by_player.get(p_norm)
             if p_inj and p_inj.get("team"):
                 t_abbr = normalize_nba_team(p_inj["team"])
@@ -547,7 +601,26 @@ class PlayerTeamResolver:
                     return away_abbr, home_abbr, False
                 if t_abbr == home_abbr:
                     return home_abbr, away_abbr, True
+            return "", "", None
 
+        if v2_sport == "nfl":
+            away_abbr = normalize_nfl_team(away_team)
+            home_abbr = normalize_nfl_team(home_team)
+            profiles = self.vacuum_eng._ensure_nfl_team_profiles()
+            away_norms = {p["norm"] for p in profiles.get(away_abbr, [])}
+            home_norms = {p["norm"] for p in profiles.get(home_abbr, [])}
+
+            res = self._match_from_sets(p_norm, away_abbr, home_abbr, away_norms, home_norms)
+            if res[0]:
+                return res
+
+            p_inj = inj_by_player.get(p_norm)
+            if p_inj and p_inj.get("team"):
+                t_abbr = normalize_nfl_team(p_inj["team"])
+                if t_abbr == away_abbr:
+                    return away_abbr, home_abbr, False
+                if t_abbr == home_abbr:
+                    return home_abbr, away_abbr, True
             return "", "", None
 
         if v2_sport == "nhl":
@@ -555,29 +628,207 @@ class PlayerTeamResolver:
             home_abbr = normalize_nhl_team(home_team)
             away_norms = self._get_nhl_roster_norms(away_abbr)
             home_norms = self._get_nhl_roster_norms(home_abbr)
-
-            if p_norm in away_norms and p_norm not in home_norms:
-                return away_abbr, home_abbr, False
-            if p_norm in home_norms and p_norm not in away_norms:
-                return home_abbr, away_abbr, True
-
-            # Last-name tiebreaker within the two active rosters
-            last_tok = p_norm.split()[-1] if p_norm else ""
-            if last_tok:
-                in_away = any(n.split()[-1] == last_tok for n in away_norms if n)
-                in_home = any(n.split()[-1] == last_tok for n in home_norms if n)
-                if in_away and not in_home:
-                    return away_abbr, home_abbr, False
-                if in_home and not in_away:
-                    return home_abbr, away_abbr, True
-
-            return "", "", None
+            return self._match_from_sets(p_norm, away_abbr, home_abbr, away_norms, home_norms)
 
         return away_team, home_team, None
 
 
 # ==============================================================================
-# V2 COMPOSITE SCORING & TIER ENGINE
+# ACTIVE-TICKET WATCHDOG (Zero Extra API Calls)
+# ==============================================================================
+def load_watchdog_state() -> dict:
+    if not WATCHDOG_STATE_FILE.exists():
+        return {}
+    try:
+        data = json.loads(WATCHDOG_STATE_FILE.read_text(encoding="utf-8"))
+        cutoff = time.time() - (72 * 3600)
+        return {k: v for k, v in data.items() if v.get("ts", 0) > cutoff}
+    except Exception:
+        return {}
+
+
+def save_watchdog_state(wd_state: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    WATCHDOG_STATE_FILE.write_text(json.dumps(wd_state, indent=2), encoding="utf-8")
+
+
+def _infer_market_from_note(note: str) -> str | None:
+    if not note:
+        return None
+    s = note.lower()
+    for pat, mkey in NOTE_TO_MARKET_PATTERNS:
+        if re.search(pat, s):
+            return mkey
+    return None
+
+
+def check_watchdog_for_event(
+    v2_sport: str,
+    sport_label: str,
+    away_abbr: str,
+    home_abbr: str,
+    game_date: str,
+    tip_short: str,
+    grouped: dict,
+    inj_ok: bool,
+    inj_by_player: dict,
+    card_entries: list[dict],
+    wd_state: dict,
+) -> None:
+    """Monitor locked active_card.json games for breaking injury shifts or sharp steam."""
+    event_teams = {t for t in (away_abbr, home_abbr) if t}
+    if not event_teams or not card_entries:
+        return
+
+    matchup_tag = f"{away_abbr}@{home_abbr}"
+    now_ts = time.time()
+
+    # Build current injury snapshot for the two teams in this locked game
+    curr_inj: dict[str, str] = {}
+    if inj_ok:
+        for info in inj_by_player.values():
+            sev = info.get("severity")
+            if sev not in ("OUT", "QUESTIONABLE"):
+                continue
+            t_code = canonical_team(info.get("team", ""), v2_sport)
+            if t_code in event_teams:
+                label = f"{t_code} {short_player_name(info['name'])}"
+                curr_inj[label] = sev
+
+    for entry in card_entries:
+        if str(entry.get("sport", "")).lower().strip() != v2_sport:
+            continue
+        if str(entry.get("date", ""))[:10] != game_date:
+            continue
+
+        e_teams = {
+            canonical_team(t, v2_sport)
+            for t in entry.get("teams", [])
+            if t
+        }
+        if not e_teams and entry.get("matchup"):
+            e_teams = {
+                canonical_team(t, v2_sport)
+                for t in parse_matchup_teams(entry["matchup"], v2_sport)
+            }
+        if not (e_teams & event_teams):
+            continue
+
+        player = (entry.get("player") or "").strip()
+        p_norm = normalize_name(player)
+        note = (entry.get("note") or "").strip()
+        entry_id = f"{game_date}|{v2_sport}|{matchup_tag}|{p_norm}"
+
+        # Check locked player's own live injury status
+        self_sev = "ACTIVE"
+        if inj_ok and p_norm and p_norm in inj_by_player:
+            sev = inj_by_player[p_norm].get("severity", "ACTIVE")
+            if sev in ("OUT", "QUESTIONABLE"):
+                self_sev = sev
+
+        # Compute current sharp consensus lines for the locked player (if present)
+        target_mkey = _infer_market_from_note(note)
+        curr_lines: dict[str, float] = {}
+        if p_norm:
+            for (mkey, cand_player, point), books_map in grouped.items():
+                if normalize_name(cand_player) != p_norm:
+                    continue
+                if target_mkey and mkey != target_mkey:
+                    continue
+                pairs = []
+                for bkey, sides in books_map.items():
+                    if "over" not in sides or "under" not in sides:
+                        continue
+                    imp_o = american_to_implied(sides["over"])
+                    imp_u = american_to_implied(sides["under"])
+                    hold = imp_o + imp_u
+                    if 0.95 <= hold <= 1.25:
+                        pairs.append((imp_o / hold, 2.0 if bkey in SHARP_BOOKS else 1.0))
+                if len(pairs) >= 3:
+                    curr_lines[f"{mkey}|{point:g}"] = round(weighted_median(pairs), 4)
+
+        prev = wd_state.get(entry_id)
+
+        # First-time baseline capture (silent unless locked player themselves is OUT/Q)
+        if prev is None:
+            wd_state[entry_id] = {
+                "ts": now_ts,
+                "date": game_date,
+                "inj": curr_inj if inj_ok else {},
+                "lines": curr_lines,
+                "self_status": self_sev,
+            }
+            if self_sev in ("OUT", "QUESTIONABLE"):
+                send_ntfy(
+                    title=f"🚨 WATCHDOG · {sport_label} · {matchup_tag}",
+                    body=(
+                        f"Locked Ticket: {player}" + (f" ({note})" if note else "") + f" · {tip_short}\n"
+                        f"⚠️ YOUR PLAYER IS LISTED {self_sev} — check full-value cash-out / status!"
+                    ),
+                    priority=4,
+                )
+            print(f"[Watchdog] Baseline set for {matchup_tag} ({player or 'game'}).")
+            continue
+
+        alerts: list[str] = []
+
+        # 1. Locked player status change
+        prev_self = prev.get("self_status", "ACTIVE")
+        if inj_ok and self_sev != prev_self:
+            if self_sev in ("OUT", "QUESTIONABLE"):
+                alerts.append(f"⚠️ YOUR PLAYER {player} NOW {self_sev} (was {prev_self})")
+            else:
+                alerts.append(f"✅ YOUR PLAYER {player} CLEARED (was {prev_self})")
+            prev["self_status"] = self_sev
+
+        # 2. Game-level injury status changes (only when ESPN fetch succeeded)
+        if inj_ok:
+            prev_inj = prev.get("inj", {})
+            new_out = [p for p, s in curr_inj.items() if s == "OUT" and prev_inj.get(p) != "OUT"]
+            new_q = [p for p, s in curr_inj.items() if s == "QUESTIONABLE" and p not in prev_inj]
+            cleared = [p for p in prev_inj if p not in curr_inj]
+
+            if new_out:
+                alerts.append(f"NEW OUT: {', '.join(new_out[:4])}")
+            if new_q:
+                alerts.append(f"NEW Q: {', '.join(new_q[:4])}")
+            if cleared:
+                alerts.append(f"CLEARED: {', '.join(cleared[:4])}")
+            prev["inj"] = curr_inj
+
+        # 3. Sharp consensus line steam on locked player's prop
+        prev_lines = prev.setdefault("lines", {})
+        steam_thresh = WATCHDOG_STEAM_PROB_DIFF if target_mkey else 0.055
+        for lk, curr_p in curr_lines.items():
+            if lk not in prev_lines:
+                prev_lines[lk] = curr_p
+                continue
+            old_p = float(prev_lines[lk])
+            diff = curr_p - old_p
+            if abs(diff) >= steam_thresh:
+                mkey_str, pt_str = lk.split("|", 1)
+                mlbl = MARKET_LABELS.get(mkey_str, mkey_str)
+                alerts.append(
+                    f"SHARP MOVE {mlbl} {pt_str}: Over fair {fmt_am(prob_to_american(old_p))} → "
+                    f"{fmt_am(prob_to_american(curr_p))} ({diff * 100:+.1f}%)"
+                )
+                prev_lines[lk] = curr_p
+
+        prev["ts"] = now_ts
+
+        if alerts:
+            ticket_lbl = f"{player} ({note})" if (player and note) else (player or matchup_tag)
+            body = f"Locked Ticket: {ticket_lbl} · {tip_short}\n" + "\n".join(alerts)
+            send_ntfy(
+                title=f"🚨 WATCHDOG · {sport_label} · {matchup_tag}",
+                body=body,
+                priority=4,
+            )
+            print(f"[Watchdog] Alert fired for {matchup_tag}: {' | '.join(alerts)}")
+
+
+# ==============================================================================
+# V2.5 COMPOSITE SCORING & TIER ENGINE
 # ==============================================================================
 def compute_v2_verdict(
     item: dict,
@@ -586,7 +837,7 @@ def compute_v2_verdict(
     inj_by_player: dict,
 ) -> dict | None:
     """
-    Runs Stage 2 structural verification across all 5 V2 modules.
+    Runs Stage 2 structural verification across all 5 V2.5 modules.
     Returns enriched alert dict, or None if suppressed by a HARD_VETO / low score.
     """
     v2_sport = item["v2_sport"]
@@ -597,14 +848,18 @@ def compute_v2_verdict(
     ev_pct = item["ev_pct"]
     away_team = item["away_team"]
     home_team = item["home_team"]
+    away_abbr = item["away_abbr"]
+    home_abbr = item["home_abbr"]
     game_date = item["game_date"]
     commence_raw = item["commence_raw"]
+    spread_val = item.get("spread_val")
+    blowout_under = bool(item.get("blowout_under", False))
 
-    # --- MODULE 5: CORRELATION LOCK & DAILY BULLET CAP (Zero network calls) ---
+    # --- MODULE 5: CORRELATION LOCK & DAILY BULLET CAP (Uses canonical 3-letter codes) ---
     corr_res = engines["correlation"].evaluate_correlation(
         sport=v2_sport,
-        team=away_team,
-        opponent=home_team,
+        team=away_abbr,
+        opponent=home_abbr,
         player_name=player,
         game_date=game_date,
     )
@@ -612,10 +867,10 @@ def compute_v2_verdict(
         print(f"V2 SUPPRESSED [{corr_res['summary']}]: {player} {item['side_short']}{point:g} {item['market']}")
         return None
 
-    # Resolve player's exact team / opponent / home-road flag
+    # Resolve player's exact team / opponent / home-road flag (NBA, NFL, NHL)
     p_team, p_opp, is_home = resolver.resolve(v2_sport, player, away_team, home_team, inj_by_player)
 
-    # --- MODULE 1: L10 GAME-LOG FLOOR & VOLATILITY ---
+    # --- MODULE 1: L10/L5 GAME-LOG FLOOR, VOLATILITY & MINUTES-SHIFT (NBA, NHL, NFL) ---
     try:
         floor_res = engines["gamelogs"].evaluate_floor(
             sport=v2_sport,
@@ -628,10 +883,10 @@ def compute_v2_verdict(
         )
     except Exception as exc:
         print(f"[V2 gamelogs] Error for {player}: {exc}")
-        floor_res = {"available": False, "score_delta": 0, "gate": "PASS", "summary": ""}
+        floor_res = {"available": False, "score_delta": 0, "gate": "PASS", "reasons": [], "summary": ""}
 
-    # --- MODULE 2: NBA USAGE-VACUUM & INJURY-IMPACT ENGINE ---
-    if v2_sport == "nba" and p_team and p_opp:
+    # --- MODULE 2: USAGE-VACUUM & STAR Q-WATCH (NBA & NFL) ---
+    if v2_sport in ("nba", "nfl") and p_team and p_opp:
         try:
             vac_res = engines["vacuum"].evaluate_vacuum(
                 sport=v2_sport,
@@ -648,7 +903,7 @@ def compute_v2_verdict(
     else:
         vac_res = {"available": False, "score_delta": 0, "gate": "PASS", "flags": [], "summary": ""}
 
-    # --- MODULE 3: NBA REST/ALTITUDE/DEFENSE & NHL GOALIE GATE ---
+    # --- MODULE 3: STAT-SPECIFIC MATCHUP, REST/ALTITUDE & NHL GOALIE GATE ---
     if v2_sport in ("nba", "nhl") and p_team and p_opp:
         try:
             matchup_res = engines["matchup"].evaluate_matchup_rest(
@@ -697,7 +952,7 @@ def compute_v2_verdict(
             print(f"V2 HARD_VETO [{mod_name}]: {player} {item['side_short']}{point:g} {item['market']} -> {res.get('summary')}")
             return None
 
-    # --- COMPUTE COMPOSITE 0-100 V2 SCORE ---
+    # --- COMPUTE COMPOSITE 0-100 V2.5 SCORE ---
     if ev_pct >= 10.0:
         base_score = 82
     elif ev_pct >= 7.0:
@@ -717,9 +972,12 @@ def compute_v2_verdict(
     if item["early_exit"]:
         market_bonus += 2
 
+    blowout_delta = 6 if blowout_under else 0
+
     raw_score = (
         base_score
         + market_bonus
+        + blowout_delta
         + int(floor_res.get("score_delta", 0))
         + int(vac_res.get("score_delta", 0))
         + int(matchup_res.get("score_delta", 0))
@@ -732,7 +990,6 @@ def compute_v2_verdict(
         for r in (floor_res, vac_res, matchup_res, wx_res)
     )
 
-    # Suppress structurally crushed thin edges silently (prevents Forsberg-style spam)
     if v2_score < MIN_V2_SCORE_NOTIFY:
         print(
             f"V2 LOW SCORE [{v2_score}/100]: Suppressed {player} {item['side_short']}{point:g} {item['market']} "
@@ -740,7 +997,6 @@ def compute_v2_verdict(
         )
         return None
 
-    # Determine Final Tier & ntfy Priority
     if downgraded:
         tier = "YELLOW"
         bubble = "🟡"
@@ -758,7 +1014,6 @@ def compute_v2_verdict(
         bubble = "🟠"
         priority = 3
 
-    # Build concise, mobile-first structural lines for ntfy
     veto_warnings: list[str] = []
     if floor_res.get("gate") == "DOWNGRADE_YELLOW":
         veto_warnings.extend(floor_res.get("reasons", []))
@@ -770,6 +1025,8 @@ def compute_v2_verdict(
         veto_warnings.extend(wx_res.get("flags", []))
 
     context_bits: list[str] = []
+    if blowout_under and spread_val is not None:
+        context_bits.append(f"Blowout Script ({spread_val:g} spread · Under boost)")
     if vac_res.get("available") and vac_res.get("summary") and vac_res.get("gate") != "DOWNGRADE_YELLOW":
         context_bits.append(vac_res["summary"])
     if matchup_res.get("available") and matchup_res.get("summary") and matchup_res.get("gate") != "DOWNGRADE_YELLOW":
@@ -777,13 +1034,7 @@ def compute_v2_verdict(
     if wx_res.get("available") and wx_res.get("summary") and wx_res.get("gate") != "DOWNGRADE_YELLOW":
         context_bits.append(wx_res["summary"])
 
-    # Clean matchup tag (e.g., CHA@ORL) for instant 1-tap Lock Bet input
-    if v2_sport == "nba":
-        matchup_tag = f"{normalize_nba_team(away_team)}@{normalize_nba_team(home_team)}"
-    elif v2_sport == "nhl":
-        matchup_tag = f"{normalize_nhl_team(away_team)}@{normalize_nhl_team(home_team)}"
-    else:
-        matchup_tag = f"{away_team.split()[-1]}@{home_team.split()[-1]}"
+    matchup_tag = f"{away_abbr}@{home_abbr}" if (away_abbr and home_abbr) else f"{away_team}@{home_team}"
 
     item.update(
         {
@@ -883,12 +1134,15 @@ def scan_sport(
     nba_stats: dict,
     engines: dict,
     resolver: PlayerTeamResolver,
+    wd_state: dict,
 ) -> list[dict]:
     events = fetch_sport_odds(sport_key, cfg["markets"])
     if not events:
         return []
 
+    v2_sport = cfg["v2_sport"]
     inj_ok, inj_by_player, inj_by_team = fetch_espn_injuries(sport_key)
+    card_entries = engines["correlation"].card.get("entries", [])
     now_utc = datetime.now(timezone.utc)
     max_utc = now_utc + timedelta(hours=MAX_HOURS_AHEAD)
     stage1_candidates = []
@@ -908,10 +1162,12 @@ def scan_sport(
         if not bookmakers:
             continue
 
-        # Blowout filter (NBA)
         spread_val = get_consensus_spread(bookmakers)
-        if cfg["max_spread"] is not None and spread_val is not None and spread_val >= cfg["max_spread"]:
-            continue
+        is_blowout_spread = (
+            cfg["max_spread"] is not None
+            and spread_val is not None
+            and spread_val >= cfg["max_spread"]
+        )
 
         grouped: dict[tuple, dict[str, dict[str, int]]] = {}
         for bm in bookmakers:
@@ -937,6 +1193,8 @@ def scan_sport(
         event_id = str(event.get("id", ""))
         away_team = event.get("away_team", "")
         home_team = event.get("home_team", "")
+        away_abbr = canonical_team(away_team, v2_sport)
+        home_abbr = canonical_team(home_team, v2_sport)
         et_dt = commence_dt.astimezone(ZoneInfo("America/New_York"))
         game_date = et_dt.date().isoformat()
         tip_short = (
@@ -944,6 +1202,24 @@ def scan_sport(
             + " ET"
         )
         compact_outs = format_compact_outs(away_team, home_team, inj_by_team) if inj_ok else ""
+
+        # --- ACTIVE-TICKET WATCHDOG CHECK (Zero Extra API Calls) ---
+        try:
+            check_watchdog_for_event(
+                v2_sport=v2_sport,
+                sport_label=cfg["label"],
+                away_abbr=away_abbr,
+                home_abbr=home_abbr,
+                game_date=game_date,
+                tip_short=tip_short,
+                grouped=grouped,
+                inj_ok=inj_ok,
+                inj_by_player=inj_by_player,
+                card_entries=card_entries,
+                wd_state=wd_state,
+            )
+        except Exception as exc:
+            print(f"[Watchdog] Error on {away_abbr}@{home_abbr}: {exc}")
 
         for (mkey, player, point), books_map in grouped.items():
             novig_by_book: dict[str, float] = {}
@@ -979,6 +1255,10 @@ def scan_sport(
                 fair_probs = {"over": fair_over, "under": 1.0 - fair_over}
 
                 for side in ("over", "under"):
+                    # Direction-aware blowout filter: block Overs on 10+ pt spreads, keep Unders
+                    if is_blowout_spread and side == "over":
+                        continue
+
                     price = books_map[target_book].get(side)
                     if price is None or not (MIN_ODDS <= price <= MAX_ODDS):
                         continue
@@ -1048,11 +1328,15 @@ def scan_sport(
                         {
                             "dedupe_key": f"{event_id}|{mkey}|{player}|{point}|{side}|{target_book}",
                             "sport": cfg["label"],
-                            "v2_sport": cfg["v2_sport"],
+                            "v2_sport": v2_sport,
                             "mkey": mkey,
                             "side": side,
                             "away_team": away_team,
                             "home_team": home_team,
+                            "away_abbr": away_abbr,
+                            "home_abbr": home_abbr,
+                            "spread_val": spread_val,
+                            "blowout_under": is_blowout_spread and side == "under",
                             "game_date": game_date,
                             "commence_raw": commence_raw,
                             "tip_short": tip_short,
@@ -1072,7 +1356,7 @@ def scan_sport(
                         }
                     )
 
-    # --- STAGE 2: LAZY V2 STRUCTURAL VERIFICATION ON STAGE 1 SURVIVORS ---
+    # --- STAGE 2: LAZY V2.5 STRUCTURAL VERIFICATION ON STAGE 1 SURVIVORS ---
     verified_alerts = []
     for cand in stage1_candidates:
         enriched = compute_v2_verdict(cand, engines, resolver, inj_by_player)
@@ -1109,7 +1393,6 @@ def main() -> None:
 
     stake = suggested_flat_stake(ACTIVE_BANKROLL)
 
-    # Initialize all 5 V2 modules (all persist inside SCANNER_CACHE_DIR = state)
     engines = {
         "gamelogs": GameLogEngine(),
         "vacuum": InjuryVacuumEngine(),
@@ -1118,32 +1401,38 @@ def main() -> None:
         "correlation": CorrelationLockEngine(),
     }
     resolver = PlayerTeamResolver(engines["vacuum"])
+    wd_state = load_watchdog_state()
 
     try:
         if TEST_PING:
             nba_inj_ok, nba_inj, _ = fetch_espn_injuries("basketball_nba")
             nfl_inj_ok, nfl_inj, _ = fetch_espn_injuries("football_nfl")
             stats_ok, nba_stats = load_nba_ftr_stats()
-            today_iso = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+            today_et = datetime.now(ZoneInfo("America/New_York")).date()
+            today_iso = today_et.isoformat()
             card_entries = [
                 e for e in engines["correlation"].card.get("entries", [])
                 if str(e.get("date", ""))[:10] == today_iso
             ]
             max_b = int(engines["correlation"].card.get("max_bullets_per_day", 3))
-            profiles = engines["vacuum"]._ensure_team_profiles()
+            nba_profiles = engines["vacuum"]._ensure_team_profiles()
+            nfl_profiles = engines["vacuum"]._ensure_nfl_team_profiles()
+            nba_ranks = engines["matchup"]._ensure_nba_team_ranks()
+            nhl_stats = engines["matchup"]._ensure_nhl_team_stats(today_et)
+            stat_def_ready = sum(1 for t in nba_ranks.values() if t.get("opp_reb_rank"))
 
             send_ntfy(
-                title="🟢 Scanner V2 Test OK",
+                title="🟢 Scanner V2.5 Test OK",
                 body=(
                     f"Roll ${ACTIVE_BANKROLL:.2f} · Stake ${stake:.2f} · Alerts {ALERTS_ENABLED}\n"
-                    f"Card ({today_iso}): {len(card_entries)}/{max_b} locked · Cache: {STATE_DIR}\n"
+                    f"Card ({today_iso}): {len(card_entries)}/{max_b} locked · Watchdog ON · Cache: {STATE_DIR}\n"
                     f"Inj: NBA {'OK' if nba_inj_ok else 'FAIL'} ({len(nba_inj)}) · NFL {'OK' if nfl_inj_ok else 'FAIL'} ({len(nfl_inj)})\n"
-                    f"NBA FTr: {'OK' if stats_ok else 'FAIL'} ({len(nba_stats)}) · Profiles: {len(profiles)} teams\n"
-                    f"V2 Modules: GameLogs · Vacuum · Matchup/Goalies · Weather · Lock"
+                    f"Profiles: NBA {len(nba_profiles)}t · NFL {len(nfl_profiles)}t · FTr {len(nba_stats)}\n"
+                    f"Matchups: NBA Stat-D {stat_def_ready}/30t · NHL Shot-D {len(nhl_stats)}t"
                 ),
                 priority=3,
             )
-            print("V2 test notification sent successfully.")
+            print("V2.5 test notification sent successfully.")
             return
 
         if not ALERTS_ENABLED and not FORCE_RUN:
@@ -1166,7 +1455,7 @@ def main() -> None:
         for sport_key, cfg in SPORTS_CONFIG.items():
             try:
                 candidates.extend(
-                    scan_sport(sport_key, cfg, nba_stats_ok, nba_stats, engines, resolver)
+                    scan_sport(sport_key, cfg, nba_stats_ok, nba_stats, engines, resolver, wd_state)
                 )
             except Exception as exc:
                 print(f"[{sport_key}] Error: {exc}")
@@ -1184,14 +1473,13 @@ def main() -> None:
                     continue
             fresh.append(item)
 
-        # Rank by Tier (GREEN > YELLOW > ORANGE), then V2 Score, then EV%
         fresh.sort(
             key=lambda x: (TIER_RANK.get(x["tier"], 0), x["v2_score"], x["ev_pct"]),
             reverse=True,
         )
         to_send = fresh[:MAX_ALERTS_PER_RUN]
 
-        print(f"V2 verified {len(candidates)} edges | {len(to_send)} new alerts to send.")
+        print(f"V2.5 verified {len(candidates)} edges | {len(to_send)} new alerts to send.")
 
         for item in to_send:
             title, body = format_v2_notification(item, stake)
@@ -1204,9 +1492,9 @@ def main() -> None:
             }
 
         save_state(state)
+        save_watchdog_state(wd_state)
 
     finally:
-        # Always persist V2 caches into state/ before Actions cache-save step runs
         engines["gamelogs"].save_caches()
         engines["vacuum"].save_caches()
         engines["matchup"].save_caches()
