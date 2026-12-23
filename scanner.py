@@ -44,8 +44,8 @@ SHARP_BOOKS = {
 MIN_ODDS = -120                  # Hard Compounding vig cap
 MAX_ODDS = 140                   # Target odds ceiling
 MIN_CONSENSUS_BOOKS = 4          # Minimum other two-way books required for fair odds
-MIN_EV_DEFAULT = 3.0             # Minimum +EV% for FanDuel (all sports) & DK NFL/NHL
-MIN_EV_DK_NBA = 2.0              # Lower DK NBA threshold for free 1st-half Early Exit
+MIN_EV_DEFAULT = 3.0             # Minimum +EV% for FanDuel (all sports), DK Unders, & DK NFL/NHL
+MIN_EV_DK_NBA = 2.0              # Lower DK NBA Over threshold for free 1st-half Early Exit
 MIN_NBA_FTA_PER_GAME = 2.0       # FTr guardrail: block NBA Points Overs below 2.0 FTA/g
 LOW_FTR_OVERRIDE_EV = 7.0        # Only pass <2.0 FTA/g Points Over if massively mispriced
 MAX_HOURS_AHEAD = 36             # Ignore games starting more than 36 hours out
@@ -1268,7 +1268,7 @@ def scan_sport(
                     ev_pct = (fair_p * dec - 1.0) * 100.0
                     min_ev = (
                         MIN_EV_DK_NBA
-                        if (target_book == "draftkings" and sport_key == "basketball_nba")
+                        if (target_book == "draftkings" and sport_key == "basketball_nba" and side == "over")
                         else MIN_EV_DEFAULT
                     )
                     if ev_pct < min_ev:
@@ -1310,7 +1310,11 @@ def scan_sport(
                             else:
                                 ftr_tag = f"{fta:.1f} FTA/g"
 
-                    early_exit = target_book == "draftkings" and sport_key == "basketball_nba"
+                    early_exit = (
+                        target_book == "draftkings"
+                        and sport_key == "basketball_nba"
+                        and side == "over"
+                    )
                     why_parts = ["Sharp lag" if sharp_count >= 1 else f"Lags {len(other_pairs)} books"]
                     if ftr_tag:
                         why_parts.append(ftr_tag)
