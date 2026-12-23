@@ -1,0 +1,79 @@
+name: Lock Active Bet
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Action (add, clear_today, clear_all, list)"
+        type: choice
+        default: add
+        options:
+          - add
+          - clear_today
+          - clear_all
+          - list
+      matchup:
+        description: "Game matchup or team (e.g., CHA@ORL or OKC)"
+        type: string
+        required: false
+        default: ""
+      sport:
+        description: "Sport (nba, nhl, nfl, cfb)"
+        type: choice
+        default: nba
+        options:
+          - nba
+          - nhl
+          - nfl
+          - cfb
+      player:
+        description: "Player name (optional, e.g., Isaiah Joe)"
+        type: string
+        required: false
+        default: ""
+      note:
+        description: "Short note (optional, e.g., U2.5 Reb +134)"
+        type: string
+        required: false
+        default: ""
+      game_date:
+        description: "Slate date (blank=today, 'tomorrow', or YYYY-MM-DD)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  update-card:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Update active_card.json
+        env:
+          ACTION: ${{ inputs.action }}
+          MATCHUP: ${{ inputs.matchup }}
+          SPORT: ${{ inputs.sport }}
+          PLAYER: ${{ inputs.player }}
+          NOTE: ${{ inputs.note }}
+          GAME_DATE: ${{ inputs.game_date }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: python modules/correlation_lock.py
+
+      - name: Commit updated active_card.json
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add active_card.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Update active_card.json (${{ inputs.action }} ${{ inputs.matchup }})"
+            git push
+          fi
