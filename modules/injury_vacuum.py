@@ -1,11 +1,12 @@
 """
 modules/injury_vacuum.py
-Module 2 of Scanner V2.5: NBA & NFL Usage-Vacuum, Next-Man-Up Playmaker, & Star Q-Watch Engine
-- Unified hyphen-safe name normalization (fixes KAT, SGA, NAW, KCP matching)
-- Role-aware Next-Man-Up Playmaker logic (e.g., Steph Curry OUT -> Brandin Podziemski)
-- Separates Probable from Questionable and adds Star Q-Watch downgrades
-- Fixed ESPN NFL byathlete categories (offense:receiving / offense:rushing / offense:passing)
-Zero API keys required. Automatically persists caches inside SCANNER_CACHE_DIR.
+Module 2 of Scanner V2.6: NBA & NFL Usage-Vacuum, Injury Freshness, Return Watch, & Star Q-Watch
+- Unified hyphen-safe normalization + team-scoped last-name fallback
+- Injury Freshness ("Baked-In" 7d+ filter) with live recovery reconciliation (state/injury_history.json)
+- Star Returned detector (warns on teammate Overs when a top scorer/creator returns after 3+ days out)
+- Missing-star profile protection: avgMinutes + avgPoints pulls (gp >= 1) + nba_stats_cache merge
+- Full NBA + NFL (WR/TE target, RB1 carry, QB1 drag) vacuum & Star Q-Watch engines
+Zero API keys required. Persists caches inside SCANNER_CACHE_DIR (default: state).
 """
 
 from __future__ import annotations
@@ -15,21 +16,29 @@ import os
 import re
 import time
 import unicodedata
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
+from zoneinfo import ZoneInfo
 
 import requests
 
-CACHE_DIR = Path(os.getenv("SCANNER_CACHE_DIR", "cache"))
+CACHE_DIR = Path(os.getenv("SCANNER_CACHE_DIR", "state"))
 PROFILES_CACHE_PATH = CACHE_DIR / "nba_team_profiles_cache.json"
 NFL_PROFILES_CACHE_PATH = CACHE_DIR / "nfl_team_profiles_cache.json"
+NBA_STATS_CACHE_PATH = CACHE_DIR / "nba_stats_cache.json"
+INJURY_HISTORY_PATH = CACHE_DIR / "injury_history.json"
 
-PROFILES_TTL_SECONDS = 12 * 3600   # Refresh league player averages every 12h
-INJURIES_TTL_SECONDS = 10 * 60     # Keep live injury snapshot fresh within a run
-REQUEST_PAUSE_SECONDS = 0.30
+PROFILES_TTL_SECONDS = 12 * 3600
+INJURIES_TTL_SECONDS = 10 * 60
+BAKED_IN_DAYS = 7
+RECENT_RETURN_DAYS = 3
+MIN_MISSED_FOR_RETURN_WATCH = 3
+REQUEST_PAUSE_SECONDS = 0.25
+ET_TZ = ZoneInfo("America/New_York")
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; PropScannerV25/2.5)",
+    "User-Agent": "Mozilla/5.0 (compatible; PropScannerV26/2.6)",
     "Accept": "application/json",
 }
 
@@ -102,7 +111,6 @@ NFL_TEAM_ALIASES: Dict[str, str] = {
 }
 
 MARKET_ALIASES: Dict[str, str] = {
-    # NBA
     "points": "PTS", "pts": "PTS", "player_points": "PTS",
     "rebounds": "REB", "reb": "REB", "player_rebounds": "REB",
     "assists": "AST", "ast": "AST", "player_assists": "AST",
@@ -111,7 +119,6 @@ MARKET_ALIASES: Dict[str, str] = {
     "p+r": "P+R", "pts+reb": "P+R", "player_points_rebounds": "P+R",
     "p+a": "P+A", "pts+ast": "P+A", "player_points_assists": "P+A",
     "r+a": "R+A", "reb+ast": "R+A", "player_rebounds_assists": "R+A",
-    # NFL
     "player_pass_yds": "PASS_YDS", "pass_yds": "PASS_YDS", "passing_yards": "PASS_YDS",
     "player_rush_yds": "RUSH_YDS", "rush_yds": "RUSH_YDS", "rushing_yards": "RUSH_YDS",
     "player_rush_attempts": "RUSH_ATT", "rush_attempts": "RUSH_ATT", "carries": "RUSH_ATT",
@@ -122,14 +129,12 @@ MARKET_ALIASES: Dict[str, str] = {
 AST_MARKETS = {"AST", "P+A", "R+A", "PRA"}
 PTS_MARKETS = {"PTS", "P+A", "P+R", "PRA", "3PM"}
 REB_MARKETS = {"REB", "P+R", "R+A", "PRA"}
-
 NFL_REC_MARKETS = {"REC", "REC_YDS"}
 NFL_RUSH_MARKETS = {"RUSH_YDS", "RUSH_ATT"}
 NFL_PASS_MARKETS = {"PASS_YDS"}
 
 
 def normalize_name(name: str) -> str:
-    """Hyphen-safe normalization identical to scanner.py (fixes KAT/SGA/NAW/KCP)."""
     if not name:
         return ""
     nfkd = unicodedata.normalize("NFKD", name)
@@ -162,6 +167,15 @@ def _parse_float(val: Any) -> float:
         return float(str(val).replace(",", "").strip())
     except (ValueError, TypeError):
         return 0.0
+
+
+def _parse_iso_date(raw: Any) -> Optional[date]:
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(str(raw)[:10])
+    except ValueError:
+        return None
 
 
 def _load_json(path: Path) -> Dict[str, Any]:
@@ -205,8 +219,22 @@ def _short_name(full_name: str) -> str:
     return full_name
 
 
+def _lookup_roster_player(
+    norm: str,
+    roster_by_norm: Dict[str, Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Exact normalized match first, then unambiguous last-name match within that team."""
+    if norm in roster_by_norm:
+        return roster_by_norm[norm]
+    last_tok = norm.split()[-1] if norm else ""
+    if not last_tok:
+        return None
+    matches = [p for k, p in roster_by_norm.items() if k and k.split()[-1] == last_tok]
+    return matches[0] if len(matches) == 1 else None
+
+
 class InjuryVacuumEngine:
-    """Evaluates NBA & NFL teammate/opponent injury vacuums and Star Q-Watch gates."""
+    """Evaluates NBA & NFL teammate/opponent injury vacuums, freshness, returns, & Star Q-Watch."""
 
     def __init__(self, session: Optional[requests.Session] = None) -> None:
         self.session = session or requests.Session()
@@ -222,6 +250,16 @@ class InjuryVacuumEngine:
         self._nfl_injuries_mem: Dict[str, List[Dict[str, Any]]] = {}
         self._nfl_injuries_ts: float = 0.0
 
+        raw_hist = _load_json(INJURY_HISTORY_PATH)
+        if isinstance(raw_hist, dict) and "active_out" in raw_hist:
+            self.injury_history: Dict[str, Any] = raw_hist
+        else:
+            # Clean migration from flat or empty history
+            self.injury_history = {"active_out": {}, "recently_returned": {}}
+        self.injury_history.setdefault("active_out", {})
+        self.injury_history.setdefault("recently_returned", {})
+        self._dirty_history = False
+
     def save_caches(self) -> None:
         if self._dirty_profiles:
             _save_json(PROFILES_CACHE_PATH, self.profiles_cache)
@@ -229,6 +267,15 @@ class InjuryVacuumEngine:
         if self._dirty_nfl_profiles:
             _save_json(NFL_PROFILES_CACHE_PATH, self.nfl_profiles_cache)
             self._dirty_nfl_profiles = False
+        if self._dirty_history:
+            today = datetime.now(ET_TZ).date()
+            ret_cutoff = (today - timedelta(days=RECENT_RETURN_DAYS + 1)).isoformat()
+            ret_map = self.injury_history.get("recently_returned", {})
+            for k in list(ret_map.keys()):
+                if str(ret_map[k].get("returned", "")) < ret_cutoff:
+                    del ret_map[k]
+            _save_json(INJURY_HISTORY_PATH, self.injury_history)
+            self._dirty_history = False
 
     def _get(self, url: str, params: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
         try:
@@ -243,7 +290,83 @@ class InjuryVacuumEngine:
             return None
 
     # ------------------------------------------------------------------
-    # 1. NBA League Player Profiles (Cached 12h in SCANNER_CACHE_DIR)
+    # 1. Injury Freshness & Return-From-Injury Reconciliation
+    # ------------------------------------------------------------------
+    def _record_out_freshness(
+        self,
+        sport_key: str,
+        team_abbr: str,
+        norm: str,
+        espn_date_raw: Any,
+    ) -> int:
+        """Track consecutive days OUT/DOUBTFUL; seeds first_seen with ESPN report date if older."""
+        today = datetime.now(ET_TZ).date()
+        today_iso = today.isoformat()
+        key = f"{sport_key}:{team_abbr}:{norm}"
+        active_out = self.injury_history["active_out"]
+
+        espn_dt = _parse_iso_date(espn_date_raw)
+        if espn_dt and espn_dt > today:
+            espn_dt = today
+
+        rec = active_out.get(key)
+        if not rec:
+            # Cold-start optimization: if ESPN's own injury timestamp is already older, honor it
+            first_dt = espn_dt if (espn_dt and (today - espn_dt).days <= 180) else today
+            active_out[key] = {
+                "first_seen": first_dt.isoformat(),
+                "last_seen": today_iso,
+            }
+            self._dirty_history = True
+            return max(0, (today - first_dt).days)
+
+        first_dt = _parse_iso_date(rec.get("first_seen")) or today
+        if espn_dt and espn_dt < first_dt and (today - espn_dt).days <= 180:
+            first_dt = espn_dt
+            rec["first_seen"] = first_dt.isoformat()
+            self._dirty_history = True
+
+        if rec.get("last_seen") != today_iso:
+            rec["last_seen"] = today_iso
+            self._dirty_history = True
+
+        return max(0, (today - first_dt).days)
+
+    def _reconcile_recovered_players(self, sport_key: str, seen_out_keys: Set[str]) -> None:
+        """Clear players who left the injury report and flag multi-day returns for 3 days."""
+        today = datetime.now(ET_TZ).date()
+        today_iso = today.isoformat()
+        prefix = f"{sport_key}:"
+        active_out = self.injury_history["active_out"]
+        recently_returned = self.injury_history["recently_returned"]
+
+        for key in list(active_out.keys()):
+            if not key.startswith(prefix) or key in seen_out_keys:
+                continue
+            rec = active_out.pop(key)
+            self._dirty_history = True
+            first_dt = _parse_iso_date(rec.get("first_seen")) or today
+            days_missed = max(0, (today - first_dt).days)
+            if days_missed >= MIN_MISSED_FOR_RETURN_WATCH:
+                recently_returned[key] = {
+                    "returned": today_iso,
+                    "days_missed": days_missed,
+                }
+
+    def _get_recent_return_norms(self, sport_key: str, team_abbr: str) -> Set[str]:
+        today = datetime.now(ET_TZ).date()
+        prefix = f"{sport_key}:{team_abbr}:"
+        out: Set[str] = set()
+        for key, rec in self.injury_history.get("recently_returned", {}).items():
+            if not key.startswith(prefix):
+                continue
+            ret_dt = _parse_iso_date(rec.get("returned"))
+            if ret_dt and (today - ret_dt).days <= RECENT_RETURN_DAYS:
+                out.add(key[len(prefix):])
+        return out
+
+    # ------------------------------------------------------------------
+    # 2. NBA League Player Profiles (avgMinutes + avgPoints + stats cache)
     # ------------------------------------------------------------------
     def _ensure_team_profiles(self) -> Dict[str, List[Dict[str, Any]]]:
         now = time.time()
@@ -251,7 +374,7 @@ class InjuryVacuumEngine:
         if (
             cached_teams
             and len(cached_teams) >= 25
-            and self.profiles_cache.get("norm_v") == 2
+            and self.profiles_cache.get("norm_v") == 4
             and (now - self.profiles_cache.get("ts", 0) < PROFILES_TTL_SECONDS)
         ):
             return cached_teams
@@ -259,98 +382,114 @@ class InjuryVacuumEngine:
         url = "https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/statistics/byathlete"
         teams: Dict[str, Dict[str, Dict[str, Any]]] = {}
 
-        for page in range(1, 7):
-            data = self._get(
-                url,
-                params={
-                    "region": "us",
-                    "lang": "en",
-                    "contentorigin": "espn",
-                    "isqualified": "false",
-                    "seasontype": "2",
-                    "limit": "100",
-                    "page": str(page),
-                    "sort": "general.avgMinutes:desc",
-                },
-            )
-            if not data:
-                break
+        # Dual sort catches both high-minute regulars AND low-GP injured stars (Embiid/LeBron/Paolo)
+        sort_passes = (
+            ("general.avgMinutes:desc", 6),
+            ("offensive.avgPoints:desc", 4),
+        )
 
-            cat_keys_map: Dict[str, List[str]] = {}
-            for cat in data.get("categories", []):
-                cname = cat.get("name", "")
-                names = cat.get("names") or cat.get("labels") or []
-                cat_keys_map[cname] = [str(n) for n in names]
+        for sort_expr, max_pages in sort_passes:
+            for page in range(1, max_pages + 1):
+                data = self._get(
+                    url,
+                    params={
+                        "region": "us", "lang": "en", "contentorigin": "espn",
+                        "isqualified": "false", "seasontype": "2",
+                        "limit": "100", "page": str(page), "sort": sort_expr,
+                    },
+                )
+                if not data:
+                    break
 
-            athletes = data.get("athletes", [])
-            if not athletes:
-                break
-
-            for entry in athletes:
-                ath = entry.get("athlete", {})
-                full_name = ath.get("displayName", "")
-                if not full_name:
-                    continue
-
-                raw_team = ath.get("teamShortName") or ""
-                if not raw_team and isinstance(ath.get("teams"), list) and ath["teams"]:
-                    last_t = ath["teams"][-1]
-                    raw_team = last_t.get("abbreviation") or last_t.get("shortDisplayName") or ""
-                team_abbr = normalize_team(raw_team)
-                if not team_abbr:
-                    continue
-
-                pos = ""
-                if isinstance(ath.get("position"), dict):
-                    pos = str(ath["position"].get("abbreviation", "")).upper()
-
-                stat_map: Dict[str, float] = {}
-                for ecat in entry.get("categories", []):
-                    cname = ecat.get("name", "")
-                    keys = cat_keys_map.get(cname, [])
-                    vals = ecat.get("values") or ecat.get("totals") or []
-                    for k, v in zip(keys, vals):
-                        stat_map[k] = _parse_float(v)
-
-                mpg = stat_map.get("avgMinutes", stat_map.get("MIN", 0.0))
-                gp = stat_map.get("gamesPlayed", stat_map.get("GP", 0.0))
-                pts = stat_map.get("avgPoints", stat_map.get("PTS", 0.0))
-                reb = stat_map.get("avgRebounds", stat_map.get("REB", 0.0))
-                ast = stat_map.get("avgAssists", stat_map.get("AST", 0.0))
-
-                if mpg < 8.0 or gp < 2:
-                    continue
-
-                norm = normalize_name(full_name)
-                teams.setdefault(team_abbr, {})[norm] = {
-                    "name": full_name,
-                    "norm": norm,
-                    "pos": pos,
-                    "gp": int(gp),
-                    "mpg": round(mpg, 1),
-                    "pts": round(pts, 1),
-                    "reb": round(reb, 1),
-                    "ast": round(ast, 1),
+                cat_keys_map = {
+                    cat.get("name", ""): [str(n) for n in (cat.get("names") or cat.get("labels") or [])]
+                    for cat in data.get("categories", [])
                 }
+                athletes = data.get("athletes", [])
+                if not athletes:
+                    break
 
-            pag = data.get("pagination", {})
-            if page >= int(pag.get("pages", page)):
-                break
+                for entry in athletes:
+                    ath = entry.get("athlete", {})
+                    full_name = ath.get("displayName", "")
+                    if not full_name:
+                        continue
+
+                    raw_team = ath.get("teamShortName") or ""
+                    if not raw_team and isinstance(ath.get("teams"), list) and ath["teams"]:
+                        last_t = ath["teams"][-1]
+                        raw_team = last_t.get("abbreviation") or last_t.get("shortDisplayName") or ""
+                    team_abbr = normalize_team(raw_team)
+                    if not team_abbr:
+                        continue
+
+                    pos = (
+                        str(ath["position"].get("abbreviation", "")).upper()
+                        if isinstance(ath.get("position"), dict)
+                        else ""
+                    )
+                    stat_map: Dict[str, float] = {}
+                    for ecat in entry.get("categories", []):
+                        keys = cat_keys_map.get(ecat.get("name", ""), [])
+                        vals = ecat.get("values") or ecat.get("totals") or []
+                        for k, v in zip(keys, vals):
+                            stat_map[k] = _parse_float(v)
+
+                    mpg = stat_map.get("avgMinutes", stat_map.get("MIN", 0.0))
+                    gp = stat_map.get("gamesPlayed", stat_map.get("GP", 0.0))
+                    pts = stat_map.get("avgPoints", stat_map.get("PTS", 0.0))
+                    reb = stat_map.get("avgRebounds", stat_map.get("REB", 0.0))
+                    ast = stat_map.get("avgAssists", stat_map.get("AST", 0.0))
+
+                    if gp < 1 or (mpg < 4.0 and pts < 6.0):
+                        continue
+
+                    norm = normalize_name(full_name)
+                    teams.setdefault(team_abbr, {})[norm] = {
+                        "name": full_name,
+                        "norm": norm,
+                        "pos": pos,
+                        "gp": int(gp),
+                        "mpg": round(mpg, 1),
+                        "pts": round(pts, 1),
+                        "reb": round(reb, 1),
+                        "ast": round(ast, 1),
+                    }
+
+                pag = data.get("pagination", {})
+                if page >= int(pag.get("pages", page)):
+                    break
+
+        # Merge enriched nba_stats_cache.json (schema_v >= 2) as an extra fallback
+        stats_cache = _load_json(NBA_STATS_CACHE_PATH)
+        for p_norm, st in (stats_cache.get("players") or {}).items():
+            t_abbr = normalize_team(st.get("team", ""))
+            if not t_abbr:
+                continue
+            pts_v = _parse_float(st.get("pts"))
+            mpg_v = _parse_float(st.get("mpg"))
+            if p_norm not in teams.setdefault(t_abbr, {}) and (pts_v >= 8.0 or mpg_v >= 12.0):
+                teams[t_abbr][p_norm] = {
+                    "name": st.get("name", p_norm),
+                    "norm": p_norm,
+                    "pos": str(st.get("pos") or "").upper(),
+                    "gp": max(1, int(_parse_float(st.get("gp")))),
+                    "mpg": round(mpg_v or 24.0, 1),
+                    "pts": round(pts_v, 1),
+                    "reb": round(_parse_float(st.get("reb")), 1),
+                    "ast": round(_parse_float(st.get("ast")), 1),
+                }
 
         if teams:
             formatted = {t: list(players.values()) for t, players in teams.items()}
-            self.profiles_cache = {"ts": now, "norm_v": 2, "teams": formatted}
+            self.profiles_cache = {"ts": now, "norm_v": 4, "teams": formatted}
             self._dirty_profiles = True
             return formatted
 
-        if cached_teams:
-            for plist in cached_teams.values():
-                for p in plist:
-                    p["norm"] = normalize_name(p.get("name", ""))
         return cached_teams or {}
 
     # ------------------------------------------------------------------
-    # 2. NFL League Skill-Player Profiles (Cached 12h in SCANNER_CACHE_DIR)
+    # 3. NFL League Skill-Player Profiles
     # ------------------------------------------------------------------
     def _ensure_nfl_team_profiles(self) -> Dict[str, List[Dict[str, Any]]]:
         now = time.time()
@@ -366,47 +505,30 @@ class InjuryVacuumEngine:
         url = "https://site.web.api.espn.com/apis/common/v3/sports/football/nfl/statistics/byathlete"
         teams: Dict[str, Dict[str, Dict[str, Any]]] = {}
 
-        # ESPN NFL v3 requires prefixed 'offense:*' categories (bare names return HTTP 400)
-        queries = [
-            ("offense:receiving", 3),
-            ("offense:rushing", 2),
-            ("offense:passing", 1),
-        ]
-
-        for cat_slug, max_pages in queries:
+        for cat_slug, max_pages in (("offense:receiving", 3), ("offense:rushing", 2), ("offense:passing", 1)):
             for page in range(1, max_pages + 1):
                 data = self._get(
                     url,
                     params={
-                        "region": "us",
-                        "lang": "en",
-                        "contentorigin": "espn",
-                        "isqualified": "false",
-                        "seasontype": "2",
-                        "category": cat_slug,
-                        "limit": "100",
-                        "page": str(page),
+                        "region": "us", "lang": "en", "contentorigin": "espn",
+                        "isqualified": "false", "seasontype": "2",
+                        "category": cat_slug, "limit": "100", "page": str(page),
                     },
                 )
                 if not data:
                     break
-
-                cat_keys_map: Dict[str, List[str]] = {}
-                for cat in data.get("categories", []):
-                    cname = cat.get("name", "")
-                    names = cat.get("names") or cat.get("labels") or []
-                    cat_keys_map[cname] = [str(n) for n in names]
-
+                cat_keys_map = {
+                    cat.get("name", ""): [str(n) for n in (cat.get("names") or cat.get("labels") or [])]
+                    for cat in data.get("categories", [])
+                }
                 athletes = data.get("athletes", [])
                 if not athletes:
                     break
-
                 for entry in athletes:
                     ath = entry.get("athlete", {})
                     full_name = ath.get("displayName", "")
                     if not full_name:
                         continue
-
                     raw_team = ath.get("teamShortName") or ""
                     if not raw_team and isinstance(ath.get("teams"), list) and ath["teams"]:
                         last_t = ath["teams"][-1]
@@ -414,47 +536,31 @@ class InjuryVacuumEngine:
                     team_abbr = normalize_nfl_team(raw_team)
                     if not team_abbr:
                         continue
-
-                    pos = ""
-                    if isinstance(ath.get("position"), dict):
-                        pos = str(ath["position"].get("abbreviation", "")).upper()
-
+                    pos = (
+                        str(ath["position"].get("abbreviation", "")).upper()
+                        if isinstance(ath.get("position"), dict)
+                        else ""
+                    )
                     stat_map: Dict[str, float] = {}
                     for ecat in entry.get("categories", []):
-                        cname = ecat.get("name", "")
-                        keys = cat_keys_map.get(cname, [])
+                        keys = cat_keys_map.get(ecat.get("name", ""), [])
                         vals = ecat.get("values") or ecat.get("totals") or []
                         for k, v in zip(keys, vals):
                             stat_map[k] = _parse_float(v)
-
                     gp = max(1.0, stat_map.get("gamesPlayed", stat_map.get("GP", 0.0)))
-                    rec_pg = stat_map.get("receptionsPerGame", stat_map.get("receptions", 0.0) / gp)
-                    rec_ypg = stat_map.get("receivingYardsPerGame", stat_map.get("receivingYards", 0.0) / gp)
-                    rush_att_pg = stat_map.get("rushingAttemptsPerGame", stat_map.get("rushingAttempts", 0.0) / gp)
-                    rush_ypg = stat_map.get("rushingYardsPerGame", stat_map.get("rushingYards", 0.0) / gp)
-                    pass_ypg = stat_map.get("passingYardsPerGame", stat_map.get("passingYards", 0.0) / gp)
-
                     norm = normalize_name(full_name)
                     existing = teams.setdefault(team_abbr, {}).get(norm, {
-                        "name": full_name,
-                        "norm": norm,
-                        "pos": pos,
-                        "gp": int(gp),
-                        "rec_pg": 0.0,
-                        "rec_ypg": 0.0,
-                        "rush_att_pg": 0.0,
-                        "rush_ypg": 0.0,
-                        "pass_ypg": 0.0,
+                        "name": full_name, "norm": norm, "pos": pos, "gp": int(gp),
+                        "rec_pg": 0.0, "rec_ypg": 0.0, "rush_att_pg": 0.0, "rush_ypg": 0.0, "pass_ypg": 0.0,
                     })
                     existing["pos"] = existing["pos"] or pos
                     existing["gp"] = max(existing["gp"], int(gp))
-                    existing["rec_pg"] = round(max(existing["rec_pg"], rec_pg), 1)
-                    existing["rec_ypg"] = round(max(existing["rec_ypg"], rec_ypg), 1)
-                    existing["rush_att_pg"] = round(max(existing["rush_att_pg"], rush_att_pg), 1)
-                    existing["rush_ypg"] = round(max(existing["rush_ypg"], rush_ypg), 1)
-                    existing["pass_ypg"] = round(max(existing["pass_ypg"], pass_ypg), 1)
+                    existing["rec_pg"] = round(max(existing["rec_pg"], stat_map.get("receptionsPerGame", stat_map.get("receptions", 0.0) / gp)), 1)
+                    existing["rec_ypg"] = round(max(existing["rec_ypg"], stat_map.get("receivingYardsPerGame", stat_map.get("receivingYards", 0.0) / gp)), 1)
+                    existing["rush_att_pg"] = round(max(existing["rush_att_pg"], stat_map.get("rushingAttemptsPerGame", stat_map.get("rushingAttempts", 0.0) / gp)), 1)
+                    existing["rush_ypg"] = round(max(existing["rush_ypg"], stat_map.get("rushingYardsPerGame", stat_map.get("rushingYards", 0.0) / gp)), 1)
+                    existing["pass_ypg"] = round(max(existing["pass_ypg"], stat_map.get("passingYardsPerGame", stat_map.get("passingYards", 0.0) / gp)), 1)
                     teams[team_abbr][norm] = existing
-
                 pag = data.get("pagination", {})
                 if page >= int(pag.get("pages", page)):
                     break
@@ -464,18 +570,19 @@ class InjuryVacuumEngine:
             self.nfl_profiles_cache = {"ts": now, "norm_v": 2, "teams": formatted}
             self._dirty_nfl_profiles = True
             return formatted
-
         return cached_teams or {}
 
     # ------------------------------------------------------------------
-    # 3. Live Injuries Fetchers (NBA & NFL, cached in-memory per run)
+    # 4. Live Injuries Fetchers (With Freshness + Recovery Reconciliation)
     # ------------------------------------------------------------------
-    def _fetch_espn_league_injuries(self, url: str, norm_team_fn) -> Dict[str, List[Dict[str, Any]]]:
+    def _fetch_espn_league_injuries(self, sport_key: str, url: str, norm_team_fn) -> Dict[str, List[Dict[str, Any]]]:
         data = self._get(url)
         if not data:
             return {}
 
         by_team: Dict[str, List[Dict[str, Any]]] = {}
+        seen_out_keys: Set[str] = set()
+
         for team_block in data.get("injuries", []):
             block_team = norm_team_fn(team_block.get("displayName", ""))
             for item in team_block.get("injuries", []):
@@ -483,7 +590,6 @@ class InjuryVacuumEngine:
                 name = ath.get("displayName", "")
                 if not name:
                     continue
-
                 ath_team_raw = ""
                 if isinstance(ath.get("team"), dict):
                     ath_team_raw = ath["team"].get("abbreviation") or ath["team"].get("displayName") or ""
@@ -493,21 +599,37 @@ class InjuryVacuumEngine:
 
                 status_str = item.get("status", "")
                 details = item.get("details", {}) or {}
-                fantasy_abbr = ""
-                if isinstance(details.get("fantasyStatus"), dict):
-                    fantasy_abbr = details["fantasyStatus"].get("abbreviation", "")
+                fantasy_abbr = (
+                    details["fantasyStatus"].get("abbreviation", "")
+                    if isinstance(details.get("fantasyStatus"), dict)
+                    else ""
+                )
                 comment = item.get("shortComment") or item.get("longComment") or ""
-
                 severity = _classify_injury_status(status_str or fantasy_abbr, comment)
                 if severity == "ACTIVE":
                     continue
 
+                norm = normalize_name(name)
+                days_out = 0
+                baked_in = False
+                if severity in ("HARD_OUT", "DOUBTFUL"):
+                    seen_out_keys.add(f"{sport_key}:{team_abbr}:{norm}")
+                    days_out = self._record_out_freshness(sport_key, team_abbr, norm, item.get("date"))
+                    baked_in = days_out >= BAKED_IN_DAYS
+
                 by_team.setdefault(team_abbr, []).append({
                     "name": name,
-                    "norm": normalize_name(name),
+                    "norm": norm,
                     "status": status_str or fantasy_abbr,
                     "severity": severity,
+                    "days_out": days_out,
+                    "baked_in": baked_in,
                 })
+
+        # Only reconcile recovered players when the league feed returned real data
+        if by_team:
+            self._reconcile_recovered_players(sport_key, seen_out_keys)
+
         return by_team
 
     def fetch_live_injuries(self, force: bool = False) -> Dict[str, List[Dict[str, Any]]]:
@@ -515,6 +637,7 @@ class InjuryVacuumEngine:
         if not force and self._injuries_mem and (now - self._injuries_ts < INJURIES_TTL_SECONDS):
             return self._injuries_mem
         fetched = self._fetch_espn_league_injuries(
+            "nba",
             "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries",
             normalize_team,
         )
@@ -528,6 +651,7 @@ class InjuryVacuumEngine:
         if not force and self._nfl_injuries_mem and (now - self._nfl_injuries_ts < INJURIES_TTL_SECONDS):
             return self._nfl_injuries_mem
         fetched = self._fetch_espn_league_injuries(
+            "nfl",
             "https://site.api.espn.com/apis/site/v2/sports/football/nfl/injuries",
             normalize_nfl_team,
         )
@@ -537,7 +661,7 @@ class InjuryVacuumEngine:
         return self._nfl_injuries_mem
 
     # ------------------------------------------------------------------
-    # 4. NBA Team Vacuum + Next-Man-Up + Star Q-Watch Summary
+    # 5. NBA Team Vacuum + Freshness + Star Return Summary
     # ------------------------------------------------------------------
     def _team_out_summary(
         self,
@@ -546,7 +670,7 @@ class InjuryVacuumEngine:
         injuries: List[Dict[str, Any]],
         exclude_norm: str = "",
     ) -> Dict[str, Any]:
-        rotation = [p for p in roster if p["mpg"] >= 15.0] or roster
+        rotation = [p for p in roster if p["mpg"] >= 15.0 or p["pts"] >= 12.0] or roster
 
         ast_sorted = sorted(rotation, key=lambda x: x["ast"], reverse=True)
         pts_sorted = sorted(rotation, key=lambda x: x["pts"], reverse=True)
@@ -560,7 +684,9 @@ class InjuryVacuumEngine:
 
         roster_by_norm = {p["norm"]: p for p in roster}
         out_players: List[Dict[str, Any]] = []
-        out_norms: set[str] = set()
+        baked_in_names: List[str] = []
+        unprofiled_fresh_out: List[str] = []
+        out_norms: Set[str] = set()
         q_stars_pts: List[Dict[str, Any]] = []
         q_stars_ast: List[Dict[str, Any]] = []
         q_stars_reb: List[Dict[str, Any]] = []
@@ -572,48 +698,71 @@ class InjuryVacuumEngine:
         for inj in injuries:
             if inj["norm"] == exclude_norm:
                 continue
-            prof = roster_by_norm.get(inj["norm"])
+            prof = _lookup_roster_player(inj["norm"], roster_by_norm)
             if not prof:
+                # Only suspicious if roster cache looks incomplete AND injury is fresh
+                if (
+                    inj["severity"] in ("HARD_OUT", "DOUBTFUL")
+                    and not inj.get("baked_in")
+                    and len(roster) < 8
+                ):
+                    unprofiled_fresh_out.append(_short_name(inj["name"]))
                 continue
 
             if inj["severity"] in ("HARD_OUT", "DOUBTFUL"):
+                out_norms.add(prof["norm"])
+                if inj.get("baked_in"):
+                    if prof["norm"] in top2_pts or prof["norm"] in top3_ast or prof["norm"] in top3_reb:
+                        baked_in_names.append(_short_name(prof["name"]))
+                    continue  # 7+ day absences are baked into lines & L5/L10 logs
+
                 weight = 1.0 if inj["severity"] == "HARD_OUT" else 0.75
                 out_players.append(prof)
-                out_norms.add(inj["norm"])
                 missing_ast += prof["ast"] * weight
                 missing_pts += prof["pts"] * weight
                 missing_reb += prof["reb"] * weight
 
-                if inj["norm"] in top3_ast:
+                if prof["norm"] in top3_ast:
                     top3_ast_out += 1
-                if inj["norm"] == top1_ast:
+                if prof["norm"] == top1_ast:
                     top1_ast_out = True
-                if inj["norm"] in top2_pts:
+                if prof["norm"] in top2_pts:
                     top2_pts_out += 1
-                if inj["norm"] in top3_reb:
+                if prof["norm"] in top3_reb:
                     top3_reb_out += 1
-                if top1_reb_player and inj["norm"] == top1_reb_player["norm"] and top1_reb_player["reb"] >= 7.5:
+                if top1_reb_player and prof["norm"] == top1_reb_player["norm"] and top1_reb_player["reb"] >= 7.5:
                     top1_reb_out = True
 
             elif inj["severity"] == "QUESTIONABLE":
-                if inj["norm"] in top2_pts and prof["pts"] >= 20.0:
+                if prof["norm"] in top2_pts and prof["pts"] >= 20.0:
                     q_stars_pts.append(prof)
-                if inj["norm"] in top3_ast and prof["ast"] >= 5.5:
+                if prof["norm"] in top3_ast and prof["ast"] >= 5.5:
                     q_stars_ast.append(prof)
-                if top1_reb_player and inj["norm"] == top1_reb_player["norm"] and prof["reb"] >= 8.5:
+                if top1_reb_player and prof["norm"] == top1_reb_player["norm"] and prof["reb"] >= 8.5:
                     q_stars_reb.append(prof)
 
-        # Identify top 2 remaining active playmaking guards (Next-Man-Up beneficiaries)
+        # Recently returned star teammates (risk of inflated L5 logs on teammate Overs)
+        ret_norms = self._get_recent_return_norms("nba", team_abbr)
+        returned_stars = [
+            p for p in rotation
+            if p["norm"] in ret_norms
+            and p["norm"] != exclude_norm
+            and p["norm"] not in out_norms
+            and (p["norm"] in top2_pts or p["norm"] == top1_ast)
+        ]
+
         active_guards = [
             p for p in rotation
             if p["norm"] not in out_norms and p.get("pos", "").upper() in ("PG", "SG", "G")
         ]
         active_guards.sort(key=lambda x: (x["ast"], x["mpg"]), reverse=True)
-        next_playmakers = {p["norm"] for p in active_guards[:2]}
 
         return {
             "team": team_abbr,
             "out_players": out_players,
+            "baked_in_names": baked_in_names,
+            "unprofiled_out": unprofiled_fresh_out,
+            "returned_stars": returned_stars,
             "missing_ast": round(missing_ast, 1),
             "missing_pts": round(missing_pts, 1),
             "missing_reb": round(missing_reb, 1),
@@ -626,11 +775,11 @@ class InjuryVacuumEngine:
             "q_stars_pts": q_stars_pts,
             "q_stars_ast": q_stars_ast,
             "q_stars_reb": q_stars_reb,
-            "next_playmakers": next_playmakers,
+            "next_playmakers": {p["norm"] for p in active_guards[:2]},
         }
 
     # ------------------------------------------------------------------
-    # 5. Main Router (NBA & NFL)
+    # 6. Main Router (NBA & NFL)
     # ------------------------------------------------------------------
     def evaluate_vacuum(
         self,
@@ -652,7 +801,10 @@ class InjuryVacuumEngine:
             return self._evaluate_nfl_vacuum(
                 player_name, team, opponent, market, side, ev_pct, injuries_by_team
             )
-        return {"available": False, "score_delta": 0, "gate": "PASS", "flags": [], "summary": "Vacuum: N/A"}
+        return {
+            "available": False, "score_delta": 0, "gate": "PASS",
+            "flags": [], "has_fresh_pts_vacuum": False, "summary": "Vacuum: N/A",
+        }
 
     def _evaluate_nba_vacuum(
         self,
@@ -666,7 +818,10 @@ class InjuryVacuumEngine:
     ) -> Dict[str, Any]:
         stat_key = MARKET_ALIASES.get(market.lower().strip())
         if not stat_key:
-            return {"available": False, "score_delta": 0, "gate": "PASS", "flags": [], "summary": "Vacuum: Unmapped stat"}
+            return {
+                "available": False, "score_delta": 0, "gate": "PASS",
+                "flags": [], "has_fresh_pts_vacuum": False, "summary": "Vacuum: Unmapped stat",
+            }
 
         team_abbr = normalize_team(team)
         opp_abbr = normalize_team(opponent)
@@ -679,32 +834,33 @@ class InjuryVacuumEngine:
         opp_roster = profiles.get(opp_abbr, [])
 
         if not team_roster:
-            return {"available": False, "score_delta": 0, "gate": "PASS", "flags": [], "summary": "Vacuum: No roster cache"}
+            return {
+                "available": False, "score_delta": 0, "gate": "PASS",
+                "flags": [], "has_fresh_pts_vacuum": False, "summary": "Vacuum: No roster cache",
+            }
 
         team_inj = injuries.get(team_abbr, [])
         opp_inj = injuries.get(opp_abbr, [])
 
-        # Target player safety net
         for inj in team_inj:
             if inj["norm"] == target_norm:
                 if inj["severity"] in ("HARD_OUT", "DOUBTFUL"):
                     return {
-                        "available": True,
-                        "score_delta": -50,
-                        "gate": "HARD_VETO",
+                        "available": True, "score_delta": -50, "gate": "HARD_VETO",
                         "flags": [f"Target {inj['status']}"],
+                        "has_fresh_pts_vacuum": False,
                         "summary": f"⚠️ VETO: {player_name} is {inj['status']}",
                     }
                 if inj["severity"] == "QUESTIONABLE" and side_l == "over":
                     return {
-                        "available": True,
-                        "score_delta": -15,
-                        "gate": "DOWNGRADE_YELLOW",
+                        "available": True, "score_delta": -15, "gate": "DOWNGRADE_YELLOW",
                         "flags": [f"Target {inj['status']} on Over"],
+                        "has_fresh_pts_vacuum": False,
                         "summary": f"⚠️ CAUTION: {player_name} is {inj['status']} (minutes risk on Over)",
                     }
 
-        target_prof = next((p for p in team_roster if p["norm"] == target_norm), None)
+        roster_by_norm = {p["norm"]: p for p in team_roster}
+        target_prof = _lookup_roster_player(target_norm, roster_by_norm)
         target_pos = (target_prof.get("pos", "") if target_prof else "").upper()
         target_mpg = target_prof.get("mpg", 22.0) if target_prof else 22.0
         target_rpg = target_prof.get("reb", 4.0) if target_prof else 4.0
@@ -725,9 +881,27 @@ class InjuryVacuumEngine:
             if gate == "PASS":
                 gate = "DOWNGRADE_YELLOW"
 
+        if team_vac["unprofiled_out"] and side_l == "under":
+            score_delta -= 8
+            if ev_pct < 5.5:
+                downgrade()
+            flags.append(f"⚠️ Unprofiled OUT ({', '.join(team_vac['unprofiled_out'][:2])})")
+
+        # Star Returned caution on teammate Overs (recent L5 logs may be inflated)
+        if team_vac["returned_stars"] and side_l == "over" and stat_key in (PTS_MARKETS | AST_MARKETS):
+            ret_lbl = ", ".join(_short_name(p["name"]) for p in team_vac["returned_stars"][:2])
+            score_delta -= 8
+            if ev_pct < 5.0:
+                downgrade()
+            flags.append(f"Star Returned ({ret_lbl} — usage compression risk)")
+
         # 1. PLAYMAKER / ASSIST VACUUM + NEXT-MAN-UP + STAR Q-WATCH
         if stat_key in AST_MARKETS:
-            ast_out_names = [_short_name(p["name"]) for p in sorted(team_vac["out_players"], key=lambda x: x["ast"], reverse=True) if p["ast"] >= 2.5][:3]
+            ast_out_names = [
+                _short_name(p["name"])
+                for p in sorted(team_vac["out_players"], key=lambda x: x["ast"], reverse=True)
+                if p["ast"] >= 2.5
+            ][:3]
             who = " + ".join(ast_out_names) if ast_out_names else "key playmakers"
             role_tag = " [Next-Man-Up Guard]" if is_next_playmaker else ""
 
@@ -761,8 +935,15 @@ class InjuryVacuumEngine:
                 flags.append(f"Q-Watch{role_tag}: {q_lbl} Questionable")
 
         # 2. SCORING / USAGE VACUUM + STAR Q-WATCH
+        has_fresh_pts_vacuum = bool(
+            team_vac["top2_pts_out"] >= 1 or team_vac["missing_pts"] >= 20.0 or team_vac["q_stars_pts"]
+        )
         if stat_key in PTS_MARKETS:
-            pts_out_names = [_short_name(p["name"]) for p in sorted(team_vac["out_players"], key=lambda x: x["pts"], reverse=True) if p["pts"] >= 12.0][:3]
+            pts_out_names = [
+                _short_name(p["name"])
+                for p in sorted(team_vac["out_players"], key=lambda x: x["pts"], reverse=True)
+                if p["pts"] >= 12.0
+            ][:3]
             who = " + ".join(pts_out_names) if pts_out_names else "top scorers"
 
             if team_vac["top2_pts_out"] >= 2 or team_vac["missing_pts"] >= 38.0:
@@ -796,7 +977,11 @@ class InjuryVacuumEngine:
 
         # 3. TEAMMATE GLASS / REBOUND VACUUM + STAR Q-WATCH
         if stat_key in REB_MARKETS:
-            reb_out_names = [_short_name(p["name"]) for p in sorted(team_vac["out_players"], key=lambda x: x["reb"], reverse=True) if p["reb"] >= 5.0][:2]
+            reb_out_names = [
+                _short_name(p["name"])
+                for p in sorted(team_vac["out_players"], key=lambda x: x["reb"], reverse=True)
+                if p["reb"] >= 5.0
+            ][:2]
             who = " + ".join(reb_out_names) if reb_out_names else "frontcourt"
 
             if team_vac["top3_reb_out"] >= 2 or team_vac["missing_reb"] >= 14.0 or team_vac["top1_reb_out"]:
@@ -833,21 +1018,27 @@ class InjuryVacuumEngine:
                     downgrade()
                     flags.append(f"Opp #1 Glass OUT ({opp_abbr}: {opp_big} · risky big Under)")
 
-        summary = " · ".join(flags) if flags else "Vacuum: Clean (No role conflict)"
+        if team_vac["baked_in_names"] and not flags:
+            summary = f"Vacuum: Baked-In ({', '.join(team_vac['baked_in_names'][:2])} 7d+)"
+        else:
+            summary = " · ".join(flags) if flags else "Vacuum: Clean (No role conflict)"
 
         return {
             "available": True,
             "score_delta": score_delta,
             "gate": gate,
             "flags": flags,
+            "target_mpg": target_mpg,
+            "has_fresh_pts_vacuum": has_fresh_pts_vacuum,
             "missing_team_ast": team_vac["missing_ast"],
             "missing_team_pts": team_vac["missing_pts"],
             "missing_team_reb": team_vac["missing_reb"],
+            "baked_in_names": team_vac["baked_in_names"],
             "summary": summary,
         }
 
     # ------------------------------------------------------------------
-    # 6. NFL Target, Carry, & QB Vacuum Engine
+    # 7. NFL Target, Carry, & QB Vacuum Engine (With Freshness Filter)
     # ------------------------------------------------------------------
     def _evaluate_nfl_vacuum(
         self,
@@ -861,7 +1052,10 @@ class InjuryVacuumEngine:
     ) -> Dict[str, Any]:
         stat_key = MARKET_ALIASES.get(market.lower().strip())
         if not stat_key:
-            return {"available": False, "score_delta": 0, "gate": "PASS", "flags": [], "summary": "NFL Vacuum: Unmapped stat"}
+            return {
+                "available": False, "score_delta": 0, "gate": "PASS",
+                "flags": [], "has_fresh_pts_vacuum": False, "summary": "NFL Vacuum: Unmapped stat",
+            }
 
         team_abbr = normalize_nfl_team(team)
         side_l = side.lower().strip()
@@ -871,58 +1065,66 @@ class InjuryVacuumEngine:
         injuries = injuries_by_team if injuries_by_team is not None else self.fetch_live_nfl_injuries()
         roster = profiles.get(team_abbr, [])
         if not roster:
-            return {"available": False, "score_delta": 0, "gate": "PASS", "flags": [], "summary": "NFL Vacuum: No roster cache"}
+            return {
+                "available": False, "score_delta": 0, "gate": "PASS",
+                "flags": [], "has_fresh_pts_vacuum": False, "summary": "NFL Vacuum: No roster cache",
+            }
 
         team_inj = injuries.get(team_abbr, [])
-
         for inj in team_inj:
             if inj["norm"] == target_norm:
                 if inj["severity"] in ("HARD_OUT", "DOUBTFUL"):
                     return {
-                        "available": True,
-                        "score_delta": -50,
-                        "gate": "HARD_VETO",
+                        "available": True, "score_delta": -50, "gate": "HARD_VETO",
                         "flags": [f"Target {inj['status']}"],
+                        "has_fresh_pts_vacuum": False,
                         "summary": f"⚠️ VETO: {player_name} is {inj['status']}",
                     }
                 if inj["severity"] == "QUESTIONABLE" and side_l == "over":
                     return {
-                        "available": True,
-                        "score_delta": -15,
-                        "gate": "DOWNGRADE_YELLOW",
+                        "available": True, "score_delta": -15, "gate": "DOWNGRADE_YELLOW",
                         "flags": [f"Target {inj['status']} on Over"],
+                        "has_fresh_pts_vacuum": False,
                         "summary": f"⚠️ CAUTION: {player_name} is {inj['status']} (snap risk on Over)",
                     }
 
         roster_by_norm = {p["norm"]: p for p in roster}
         top2_rec = {p["norm"] for p in sorted(roster, key=lambda x: x["rec_ypg"], reverse=True)[:2]}
         top1_rush = next((p["norm"] for p in sorted(roster, key=lambda x: x["rush_att_pg"], reverse=True)[:1]), "")
-        qb1 = next((p["norm"] for p in sorted(roster, key=lambda x: x["pass_ypg"], reverse=True)[:1] if p["pass_ypg"] >= 160.0), "")
+        qb1 = next(
+            (p["norm"] for p in sorted(roster, key=lambda x: x["pass_ypg"], reverse=True)[:1] if p["pass_ypg"] >= 160.0),
+            "",
+        )
 
         out_rec: List[Dict[str, Any]] = []
         q_rec: List[Dict[str, Any]] = []
         out_rb1: Optional[Dict[str, Any]] = None
         q_rb1: Optional[Dict[str, Any]] = None
         qb1_out: Optional[Dict[str, Any]] = None
+        baked_in_names: List[str] = []
 
         for inj in team_inj:
             if inj["norm"] == target_norm:
                 continue
-            prof = roster_by_norm.get(inj["norm"])
+            prof = _lookup_roster_player(inj["norm"], roster_by_norm)
             if not prof:
                 continue
 
             if inj["severity"] in ("HARD_OUT", "DOUBTFUL"):
-                if inj["norm"] in top2_rec and (prof["rec_pg"] >= 4.0 or prof["rec_ypg"] >= 55.0):
+                if inj.get("baked_in"):
+                    if prof["norm"] in top2_rec or prof["norm"] in (top1_rush, qb1):
+                        baked_in_names.append(_short_name(prof["name"]))
+                    continue
+                if prof["norm"] in top2_rec and (prof["rec_pg"] >= 4.0 or prof["rec_ypg"] >= 55.0):
                     out_rec.append(prof)
-                if inj["norm"] == top1_rush and (prof["rush_att_pg"] >= 10.0 or prof["rush_ypg"] >= 45.0):
+                if prof["norm"] == top1_rush and (prof["rush_att_pg"] >= 10.0 or prof["rush_ypg"] >= 45.0):
                     out_rb1 = prof
-                if inj["norm"] == qb1:
+                if prof["norm"] == qb1:
                     qb1_out = prof
             elif inj["severity"] == "QUESTIONABLE":
-                if inj["norm"] in top2_rec and (prof["rec_pg"] >= 5.0 or prof["rec_ypg"] >= 65.0):
+                if prof["norm"] in top2_rec and (prof["rec_pg"] >= 5.0 or prof["rec_ypg"] >= 65.0):
                     q_rec.append(prof)
-                if inj["norm"] == top1_rush and (prof["rush_att_pg"] >= 12.0 or prof["rush_ypg"] >= 55.0):
+                if prof["norm"] == top1_rush and (prof["rush_att_pg"] >= 12.0 or prof["rush_ypg"] >= 55.0):
                     q_rb1 = prof
 
         score_delta = 0
@@ -994,11 +1196,16 @@ class InjuryVacuumEngine:
                 score_delta += 8
                 flags.append(f"Pass-Catcher OUT Boost ({who})")
 
-        summary = " · ".join(flags) if flags else "NFL Vacuum: Clean"
+        if baked_in_names and not flags:
+            summary = f"NFL Vacuum: Baked-In ({', '.join(baked_in_names[:2])} 7d+)"
+        else:
+            summary = " · ".join(flags) if flags else "NFL Vacuum: Clean"
+
         return {
             "available": True,
             "score_delta": score_delta,
             "gate": gate,
             "flags": flags,
+            "has_fresh_pts_vacuum": False,
             "summary": summary,
         }
