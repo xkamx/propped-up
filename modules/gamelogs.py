@@ -1,11 +1,10 @@
 """
 modules/gamelogs.py
-Module 1 of Scanner V2.5: L10/L5 Game-Log Floor, Volatility, & Minutes-Shift Engine
+Module 1 of Scanner V2.6: L10/L5 Game-Log Floor, Volatility, & Minutes-Shift Engine
 - Covers NBA (PTS/REB/AST/3PM/combos), NHL (SOG & Goalie Saves), and NFL (Pass/Rush/Rec)
-- Fixed ESPN NFL byathlete categories (offense:receiving / offense:rushing / offense:passing)
-- Detects L3 vs. L10 NBA minutes spikes/drops (+/- 5.0 MPG) to catch role shifts & caps
-- Unified hyphen-safe normalization (fixes KAT, SGA, NAW, KCP matching)
-Zero API keys and zero extra pip dependencies. Persists caches inside SCANNER_CACHE_DIR.
+- Symmetric L3 vs. L10 NBA minutes-shift gate (+/- 5.0 MPG requires 8.0%+ EV AND sharp_count >= 1)
+- Exposes l10_hit_pct / l10_mpg / l3_mpg cleanly to scanner.py for cross-module 3PM & blowout checks
+Zero API keys and zero extra pip dependencies. Persists caches inside SCANNER_CACHE_DIR (default: state).
 """
 
 from __future__ import annotations
@@ -21,17 +20,17 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
-CACHE_DIR = Path(os.getenv("SCANNER_CACHE_DIR", "cache"))
+CACHE_DIR = Path(os.getenv("SCANNER_CACHE_DIR", "state"))
 GAMELOGS_CACHE_PATH = CACHE_DIR / "gamelogs_cache.json"
 ID_MAP_CACHE_PATH = CACHE_DIR / "player_id_map_cache.json"
 
 SCHEMA_VERSION = 2
-LOG_TTL_SECONDS = 6 * 3600       # Refresh individual player game logs every 6h
-ID_MAP_TTL_SECONDS = 24 * 3600   # Refresh ESPN athlete ID directories every 24h
+LOG_TTL_SECONDS = 6 * 3600
+ID_MAP_TTL_SECONDS = 24 * 3600
 REQUEST_PAUSE_SECONDS = 0.25
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; PropScannerV25/2.5)",
+    "User-Agent": "Mozilla/5.0 (compatible; PropScannerV26/2.6)",
     "Accept": "application/json",
 }
 
@@ -61,7 +60,6 @@ NFL_MARKETS: Dict[str, str] = {
 
 
 def normalize_name(name: str) -> str:
-    """Unified hyphen-safe normalization identical to scanner.py & injury_vacuum.py."""
     if not name:
         return ""
     nfkd = unicodedata.normalize("NFKD", name)
@@ -92,7 +90,6 @@ def _parse_float(val: Any, take_first_if_dash: bool = False) -> float:
 
 
 def _parse_minutes(val: Any) -> float:
-    """Parse '34:15', '34', or 34.0 into float minutes."""
     if val is None:
         return 0.0
     if isinstance(val, (int, float)):
@@ -142,11 +139,7 @@ class GameLogEngine:
         raw_ids = _load_json(ID_MAP_CACHE_PATH)
         if raw_ids.get("schema_v") != SCHEMA_VERSION:
             self.id_cache: Dict[str, Any] = {
-                "schema_v": SCHEMA_VERSION,
-                "nba": {},
-                "nfl": {},
-                "nhl": {},
-                "ts": {},
+                "schema_v": SCHEMA_VERSION, "nba": {}, "nfl": {}, "nhl": {}, "ts": {},
             }
             self._dirty_ids = True
         else:
@@ -181,9 +174,6 @@ class GameLogEngine:
             print(f"[GameLogs] Error for {url}: {exc}")
             return None
 
-    # ------------------------------------------------------------------
-    # 1. Player ID Resolution (NBA, NFL, NHL)
-    # ------------------------------------------------------------------
     def _ensure_espn_nba_ids(self) -> Dict[str, str]:
         now = time.time()
         ts = float(self.id_cache.get("ts", {}).get("nba", 0))
@@ -197,14 +187,9 @@ class GameLogEngine:
             data = self._get_json(
                 url,
                 params={
-                    "region": "us",
-                    "lang": "en",
-                    "contentorigin": "espn",
-                    "isqualified": "false",
-                    "seasontype": "2",
-                    "limit": "100",
-                    "page": str(page),
-                    "sort": "general.avgMinutes:desc",
+                    "region": "us", "lang": "en", "contentorigin": "espn",
+                    "isqualified": "false", "seasontype": "2",
+                    "limit": "100", "page": str(page), "sort": "general.avgMinutes:desc",
                 },
             )
             if not isinstance(data, dict):
@@ -237,25 +222,14 @@ class GameLogEngine:
 
         url = "https://site.web.api.espn.com/apis/common/v3/sports/football/nfl/statistics/byathlete"
         found: Dict[str, str] = dict(existing)
-        # ESPN NFL v3 requires prefixed 'offense:*' categories (bare names return HTTP 400)
-        queries = [
-            ("offense:receiving", 3),
-            ("offense:rushing", 2),
-            ("offense:passing", 1),
-        ]
-        for cat_slug, max_pages in queries:
+        for cat_slug, max_pages in (("offense:receiving", 3), ("offense:rushing", 2), ("offense:passing", 1)):
             for page in range(1, max_pages + 1):
                 data = self._get_json(
                     url,
                     params={
-                        "region": "us",
-                        "lang": "en",
-                        "contentorigin": "espn",
-                        "isqualified": "false",
-                        "seasontype": "2",
-                        "category": cat_slug,
-                        "limit": "100",
-                        "page": str(page),
+                        "region": "us", "lang": "en", "contentorigin": "espn",
+                        "isqualified": "false", "seasontype": "2",
+                        "category": cat_slug, "limit": "100", "page": str(page),
                     },
                 )
                 if not isinstance(data, dict):
@@ -280,7 +254,6 @@ class GameLogEngine:
         return found
 
     def _search_espn_player_id(self, league: str, player_name: str) -> Optional[str]:
-        """Fallback live search on ESPN for rookies or returning injured players."""
         data = self._get_json(
             "https://site.web.api.espn.com/apis/common/v3/search",
             params={"query": player_name, "limit": "5", "type": "player"},
@@ -288,9 +261,8 @@ class GameLogEngine:
         if not isinstance(data, dict):
             return None
         target_norm = normalize_name(player_name)
-        items = data.get("items") or []
         best_id = None
-        for item in items:
+        for item in data.get("items") or []:
             item_league = str(item.get("league") or "").lower()
             if league not in item_league:
                 continue
@@ -306,11 +278,9 @@ class GameLogEngine:
         p_norm = normalize_name(player_name)
         if not p_norm:
             return None
-
         directory = self._ensure_espn_nba_ids() if sport == "nba" else self._ensure_espn_nfl_ids()
         if p_norm in directory:
             return directory[p_norm]
-
         pid = self._search_espn_player_id(sport, player_name)
         if pid:
             self.id_cache.setdefault(sport, {})[p_norm] = pid
@@ -350,19 +320,13 @@ class GameLogEngine:
             self._dirty_ids = True
         return best_id
 
-    # ------------------------------------------------------------------
-    # 2. Fetch & Parse Game Logs (Cached 6h per player)
-    # ------------------------------------------------------------------
     def _extract_espn_events_list(self, payload: Dict[str, Any]) -> List[Tuple[str, Optional[bool], List[Any]]]:
-        """Extract chronological (newest-first) list of (game_date, is_home, stats_list)."""
         events_meta = payload.get("events") or {}
         rows: List[Tuple[str, str, Optional[bool], List[Any]]] = []
         seen_eids: set[str] = set()
 
-        season_types = payload.get("seasonTypes") or []
-        for st in season_types:
-            st_name = str(st.get("displayName") or "").lower()
-            if "preseason" in st_name:
+        for st in payload.get("seasonTypes") or []:
+            if "preseason" in str(st.get("displayName") or "").lower():
                 continue
             for cat in st.get("categories") or []:
                 for ev in cat.get("events") or []:
@@ -414,7 +378,6 @@ class GameLogEngine:
             pts = _parse_float(s_by_name.get("points", s_by_lbl.get("PTS")))
             reb = _parse_float(s_by_name.get("rebounds", s_by_lbl.get("REB")))
             ast = _parse_float(s_by_name.get("assists", s_by_lbl.get("AST")))
-
             raw_3pt = s_by_name.get(
                 "threepointfieldgoalsmade-threepointfieldgoalsattempted",
                 s_by_lbl.get("3PT", s_by_lbl.get("3PM")),
@@ -422,17 +385,9 @@ class GameLogEngine:
             tpm = _parse_float(raw_3pt, take_first_if_dash=True)
 
             games.append({
-                "date": gdate[:10],
-                "is_home": is_home,
-                "min": round(mins, 1),
-                "PTS": pts,
-                "REB": reb,
-                "AST": ast,
-                "3PM": tpm,
-                "PRA": pts + reb + ast,
-                "P+R": pts + reb,
-                "P+A": pts + ast,
-                "R+A": reb + ast,
+                "date": gdate[:10], "is_home": is_home, "min": round(mins, 1),
+                "PTS": pts, "REB": reb, "AST": ast, "3PM": tpm,
+                "PRA": pts + reb + ast, "P+R": pts + reb, "P+A": pts + ast, "R+A": reb + ast,
             })
 
         if games:
@@ -466,30 +421,19 @@ class GameLogEngine:
             if not names:
                 continue
             s_map = {names[i]: stats[i] for i in range(min(len(names), len(stats)))}
-
-            entry: Dict[str, Any] = {
-                "date": gdate[:10],
-                "is_home": is_home,
-                "min": 0.0,
-            }
-            has_any_stat = False
-            if "passingyards" in s_map:
-                entry["PASS_YDS"] = _parse_float(s_map["passingyards"])
-                has_any_stat = True
-            if "rushingyards" in s_map:
-                entry["RUSH_YDS"] = _parse_float(s_map["rushingyards"])
-                has_any_stat = True
-            if "rushingattempts" in s_map:
-                entry["RUSH_ATT"] = _parse_float(s_map["rushingattempts"])
-                has_any_stat = True
-            if "receivingyards" in s_map:
-                entry["REC_YDS"] = _parse_float(s_map["receivingyards"])
-                has_any_stat = True
-            if "receptions" in s_map:
-                entry["REC"] = _parse_float(s_map["receptions"])
-                has_any_stat = True
-
-            if has_any_stat:
+            entry: Dict[str, Any] = {"date": gdate[:10], "is_home": is_home, "min": 0.0}
+            has_any = False
+            for src_k, dst_k in (
+                ("passingyards", "PASS_YDS"),
+                ("rushingyards", "RUSH_YDS"),
+                ("rushingattempts", "RUSH_ATT"),
+                ("receivingyards", "REC_YDS"),
+                ("receptions", "REC"),
+            ):
+                if src_k in s_map:
+                    entry[dst_k] = _parse_float(s_map[src_k])
+                    has_any = True
+            if has_any:
                 games.append(entry)
 
         if games:
@@ -522,36 +466,22 @@ class GameLogEngine:
             if stat_key == "SAVES":
                 sa = _parse_float(g.get("shotsAgainst"))
                 ga = _parse_float(g.get("goalsAgainst"))
-                started = g.get("gamesStarted")
-                if started == 0 and sa < 10.0:
+                if g.get("gamesStarted") == 0 and sa < 10.0:
                     continue
                 if sa <= 0.0 and toi <= 0.0:
                     continue
                 saves_val = _parse_float(g.get("saves")) if g.get("saves") is not None else max(0.0, sa - ga)
-                games.append({
-                    "date": str(g.get("gameDate") or "")[:10],
-                    "is_home": is_home,
-                    "min": round(toi, 1),
-                    "SAVES": saves_val,
-                })
+                games.append({"date": str(g.get("gameDate") or "")[:10], "is_home": is_home, "min": round(toi, 1), "SAVES": saves_val})
             else:
                 if toi <= 0.0:
                     continue
-                games.append({
-                    "date": str(g.get("gameDate") or "")[:10],
-                    "is_home": is_home,
-                    "min": round(toi, 1),
-                    "SOG": _parse_float(g.get("shots")),
-                })
+                games.append({"date": str(g.get("gameDate") or "")[:10], "is_home": is_home, "min": round(toi, 1), "SOG": _parse_float(g.get("shots"))})
 
         if games:
             self.logs_cache["players"][cache_key] = {"ts": now, "games": games}
             self._dirty_logs = True
         return games
 
-    # ------------------------------------------------------------------
-    # 3. Main Floor, Volatility, & Minutes-Shift Evaluation Gate
-    # ------------------------------------------------------------------
     def evaluate_floor(
         self,
         sport: str,
@@ -561,6 +491,7 @@ class GameLogEngine:
         line: float,
         ev_pct: float,
         is_home: Optional[bool] = None,
+        sharp_count: int = 0,
     ) -> Dict[str, Any]:
         sport_l = (sport or "").lower().strip()
         mkt_l = (market or "").lower().strip()
@@ -584,10 +515,7 @@ class GameLogEngine:
         valid_games = [g for g in games if stat_key in g]
         if len(valid_games) < 4:
             return {
-                "available": False,
-                "score_delta": 0,
-                "gate": "PASS",
-                "reasons": [],
+                "available": False, "score_delta": 0, "gate": "PASS", "reasons": [],
                 "summary": f"Floor: Small sample ({len(valid_games)}g)",
             }
 
@@ -599,8 +527,7 @@ class GameLogEngine:
         l10_vals = [float(g[stat_key]) for g in l10_games]
         l5_vals = [float(g[stat_key]) for g in l5_games]
 
-        n10 = len(l10_vals)
-        n5 = len(l5_vals)
+        n10, n5 = len(l10_vals), len(l5_vals)
         l10_hits = sum(1 for v in l10_vals if _hit(v))
         l5_hits = sum(1 for v in l5_vals if _hit(v))
         l10_pct = int(round(100.0 * l10_hits / n10))
@@ -651,7 +578,7 @@ class GameLogEngine:
                 elif sp_pct <= 25:
                     score_delta -= 3
 
-        # NBA L3 vs. L10 Minutes-Shift Detector
+        # NBA L3 vs. L10 Minutes-Shift Gate (V2.6: requires 8.0%+ EV AND sharp_count >= 1 to override)
         min_str = ""
         l10_mpg = l3_mpg = min_diff = 0.0
         if sport_l == "nba":
@@ -665,20 +592,20 @@ class GameLogEngine:
                 min_diff = round(l3_mpg - l10_mpg, 1)
                 if min_diff >= 5.0:
                     if side_l == "under":
-                        score_delta -= 12
-                        if ev_pct < 6.5:
+                        score_delta -= 14
+                        if ev_pct < 8.0 or sharp_count < 1:
                             gate = "DOWNGRADE_YELLOW"
-                        reasons.append(f"Min Spike (L3 {l3_mpg:.1f}m vs L10 {l10_mpg:.1f}m)")
+                            reasons.append(f"Min Spike (L3 {l3_mpg:.1f}m vs L10 {l10_mpg:.1f}m · needs 8%+ EV & sharp)")
                         min_str = f"{l10_mpg:.1f}m (↑L3 {l3_mpg:.1f}m)"
                     else:
                         score_delta += 6
                         min_str = f"{l10_mpg:.1f}m (↑L3 {l3_mpg:.1f}m)"
                 elif min_diff <= -5.0:
                     if side_l == "over":
-                        score_delta -= 12
-                        if ev_pct < 6.5:
+                        score_delta -= 14
+                        if ev_pct < 8.0 or sharp_count < 1:
                             gate = "DOWNGRADE_YELLOW"
-                        reasons.append(f"Min Drop (L3 {l3_mpg:.1f}m vs L10 {l10_mpg:.1f}m)")
+                            reasons.append(f"Min Drop (L3 {l3_mpg:.1f}m vs L10 {l10_mpg:.1f}m · needs 8%+ EV & sharp)")
                         min_str = f"{l10_mpg:.1f}m (↓L3 {l3_mpg:.1f}m)"
                     else:
                         score_delta += 6
