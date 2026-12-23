@@ -2,7 +2,8 @@
 modules/matchup_rest.py
 Module 3 of Scanner V2.5: Stat-Specific NBA/NHL Matchups, Rest/B2B/Altitude, & NHL Goalie Gate
 - Stat-specific NBA opponent defense ranks (PTS, REB, AST, 3PM, Opp FG%, & Opp Own FG%)
-- NHL team Shots For / Shots Against per game via official api.nhle.com REST stats API
+  via ESPN byteam JSON + embedded __espnfitt__ JSON + resilient HTML fallback
+- NHL team Shots For / Shots Against per game via pre-encoded api.nhle.com Cayenne URL
 - Unified hyphen-safe & accent-safe normalization (fixes KAT/SGA/Montréal matching)
 Zero API keys and zero extra pip dependencies. Persists caches inside SCANNER_CACHE_DIR.
 """
@@ -25,7 +26,7 @@ import requests
 CACHE_DIR = Path(os.getenv("SCANNER_CACHE_DIR", "cache"))
 MATCHUP_CACHE_PATH = CACHE_DIR / "matchup_rest_cache.json"
 
-STATS_SCHEMA_VERSION = 2
+STATS_SCHEMA_VERSION = 3
 STANDINGS_TTL_SECONDS = 12 * 3600   # Refresh NBA/NHL team stat ranks every 12h
 SCHEDULE_TTL_SECONDS = 12 * 3600    # Refresh schedule/rest windows every 12h
 GOALIE_TTL_SECONDS = 15 * 60        # Refresh NHL goalie confirmations every 15m
@@ -67,7 +68,7 @@ NBA_TEAM_ALIASES: Dict[str, str] = {
     "OKC": "OKC", "OKLAHOMA CITY": "OKC", "OKLAHOMA CITY THUNDER": "OKC", "THUNDER": "OKC",
     "ORL": "ORL", "ORLANDO": "ORL", "ORLANDO MAGIC": "ORL", "MAGIC": "ORL",
     "PHI": "PHI", "PHILADELPHIA": "PHI", "PHILADELPHIA 76ERS": "PHI", "76ERS": "PHI",
-    "PHX": "PHX", "PHO": "PHX", "PHOENIX": "PHX", "PHOENIX SUNS": "PHX", "SUNS": "PHX",
+    "PHX": "PHX", "PHOENIX": "PHX", "PHOENIX SUNS": "PHX", "SUNS": "PHX",
     "POR": "POR", "PORTLAND": "POR", "PORTLAND TRAIL BLAZERS": "POR", "TRAIL BLAZERS": "POR",
     "SAC": "SAC", "SACRAMENTO": "SAC", "SACRAMENTO KINGS": "SAC", "KINGS": "SAC",
     "SA": "SAS", "SAS": "SAS", "SAN ANTONIO": "SAS", "SAN ANTONIO SPURS": "SAS", "SPURS": "SAS",
@@ -137,7 +138,7 @@ def _strip_accents(text: str) -> str:
 
 
 def normalize_name(name: str) -> str:
-    """Unified hyphen-safe normalization identical to scanner.py & injury_vacuum.py."""
+    """Unified hyphen-safe normalization identical to scanner.py & Patches 1-3."""
     if not name:
         return ""
     s = _strip_accents(name).lower().replace(".", "").replace("'", "").replace("-", " ")
@@ -205,8 +206,171 @@ def _save_json(path: Path, data: Dict[str, Any]) -> None:
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
+# ----------------------------------------------------------------------
+# ESPN NBA Team Stat Extractors (byteam JSON + __espnfitt__ + HTML)
+# ----------------------------------------------------------------------
+def _extract_stat_bundle(stat_map: Dict[str, float]) -> Dict[str, float]:
+    """Normalize ESPN stat names/labels into {'pts', 'fg_pct', 'tpm', 'reb', 'ast'}."""
+    low = {k.lower().strip(): v for k, v in stat_map.items()}
+    pts = low.get("avgpoints") or low.get("pts") or low.get("points") or 0.0
+    fg_pct = low.get("fieldgoalpct") or low.get("fg%") or low.get("fgp") or 0.0
+    tpm = (
+        low.get("avgthreepointfieldgoalsmade")
+        or low.get("threepointfieldgoalsmade")
+        or low.get("3pm")
+        or 0.0
+    )
+    reb = low.get("avgrebounds") or low.get("reb") or low.get("rebounds") or 0.0
+    ast = low.get("avgassists") or low.get("ast") or low.get("assists") or 0.0
+    return {
+        "pts": round(pts, 1),
+        "fg_pct": round(fg_pct, 1),
+        "tpm": round(tpm, 1),
+        "reb": round(reb, 1),
+        "ast": round(ast, 1),
+    }
+
+
+def _parse_espn_byteam_json(data: Any) -> Dict[str, Dict[str, float]]:
+    """Parse ESPN site.web.api.espn.com .../nba/statistics/byteam JSON payload."""
+    if not isinstance(data, dict):
+        return {}
+
+    cat_names: Dict[str, List[str]] = {}
+    cat_labels: Dict[str, List[str]] = {}
+    for cat in data.get("categories") or []:
+        cname = str(cat.get("name") or "").lower()
+        cat_names[cname] = [str(n) for n in (cat.get("names") or [])]
+        cat_labels[cname] = [str(lb) for lb in (cat.get("labels") or [])]
+
+    entries = data.get("teams") or data.get("entries") or []
+    out: Dict[str, Dict[str, float]] = {}
+
+    for entry in entries:
+        t_obj = entry.get("team") or entry
+        raw_t = (
+            t_obj.get("abbreviation")
+            or t_obj.get("displayName")
+            or t_obj.get("shortDisplayName")
+            or ""
+        )
+        abbr = _lookup_nba_team_exact(raw_t)
+        if not abbr:
+            continue
+
+        stat_map: Dict[str, float] = {}
+        for ecat in entry.get("categories") or []:
+            cname = str(ecat.get("name") or "").lower()
+            vals = ecat.get("values") or ecat.get("totals") or []
+            names = cat_names.get(cname, [])
+            labels = cat_labels.get(cname, [])
+            for idx, v in enumerate(vals):
+                fv = _parse_float(v)
+                if idx < len(names) and names[idx]:
+                    stat_map[names[idx]] = fv
+                if idx < len(labels) and labels[idx]:
+                    stat_map[labels[idx]] = fv
+
+        bundle = _extract_stat_bundle(stat_map)
+        if bundle["pts"] > 0 or bundle["reb"] > 0 or bundle["ast"] > 0:
+            out[abbr] = bundle
+
+    return out
+
+
+def _extract_espnfitt_json(html: str) -> Optional[Dict[str, Any]]:
+    marker = re.search(r"window\[['\"]__espnfitt__['\"]\]\s*=\s*", html)
+    if not marker:
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(html, marker.end())
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def _parse_espnfitt_nba_stats(payload: Dict[str, Any]) -> Dict[str, Dict[str, float]]:
+    """Walk ESPN's embedded __espnfitt__ JSON for the 30-team stats table."""
+    best: Dict[str, Dict[str, float]] = {}
+
+    def _walk(node: Any) -> None:
+        nonlocal best
+        if len(best) >= 28:
+            return
+        if isinstance(node, dict):
+            rows = None
+            for rk in ("teams", "teamStats", "rows", "entries"):
+                cand = node.get(rk)
+                if isinstance(cand, list) and 25 <= len(cand) <= 35:
+                    rows = cand
+                    break
+
+            if rows is not None:
+                col_keys: List[str] = []
+                for hk in ("headers", "columns", "labels", "names", "stats"):
+                    hcand = node.get(hk)
+                    if isinstance(hcand, list) and hcand:
+                        for h in hcand:
+                            if isinstance(h, dict):
+                                col_keys.append(str(h.get("name") or h.get("label") or h.get("displayName") or ""))
+                            elif isinstance(h, str):
+                                col_keys.append(h)
+                        if any(k.upper() in ("PTS", "REB", "AST", "AVGPOINTS") for k in col_keys):
+                            break
+                        col_keys = []
+
+                parsed: Dict[str, Dict[str, float]] = {}
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    t_obj = row.get("team") if isinstance(row.get("team"), dict) else row
+                    abbr = ""
+                    for tk in ("abbreviation", "displayName", "shortDisplayName", "name", "team"):
+                        v = t_obj.get(tk) if isinstance(t_obj, dict) else None
+                        if isinstance(v, str):
+                            abbr = _lookup_nba_team_exact(v)
+                            if abbr:
+                                break
+                    if not abbr:
+                        continue
+
+                    stat_map: Dict[str, float] = {}
+                    raw_stats = row.get("stats") or row.get("values") or []
+                    if isinstance(raw_stats, list):
+                        if raw_stats and isinstance(raw_stats[0], dict):
+                            for s in raw_stats:
+                                val = _parse_float(s.get("value", s.get("displayValue")))
+                                for sk in ("name", "label", "abbreviation"):
+                                    if s.get(sk):
+                                        stat_map[str(s[sk])] = val
+                        elif col_keys and len(raw_stats) >= len(col_keys):
+                            offset = len(raw_stats) - len(col_keys)
+                            for i, ck in enumerate(col_keys):
+                                if ck:
+                                    stat_map[ck] = _parse_float(raw_stats[i + offset])
+                    elif isinstance(raw_stats, dict):
+                        for k, v in raw_stats.items():
+                            stat_map[str(k)] = _parse_float(v)
+
+                    bundle = _extract_stat_bundle(stat_map)
+                    if bundle["reb"] > 0 or bundle["ast"] > 0 or bundle["fg_pct"] > 0:
+                        parsed[abbr] = bundle
+
+                if len(parsed) > len(best):
+                    best = parsed
+
+            for v in node.values():
+                _walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(payload)
+    return best
+
+
 class _SimpleTableParser(HTMLParser):
-    """Lightweight stdlib HTML table extractor for ESPN NBA team stat sheets."""
+    """Lightweight stdlib HTML table extractor (captures text + img alt / anchor title)."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -223,6 +387,10 @@ class _SimpleTableParser(HTMLParser):
             self._row = []
         elif t in ("td", "th") and self._row is not None:
             self._cell = []
+        elif self._cell is not None and t in ("img", "a"):
+            for k, v in attrs:
+                if k in ("alt", "title") and v and v.strip():
+                    self._cell.append(v.strip())
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
@@ -246,8 +414,7 @@ class _SimpleTableParser(HTMLParser):
 
 
 def _extract_team_from_cells(row: List[List[str]]) -> str:
-    """Inspect a parsed HTML table row and return canonical NBA team abbr if found."""
-    for cell_parts in row[:2]:
+    for cell_parts in row:
         for part in cell_parts:
             abbr = _lookup_nba_team_exact(part)
             if abbr:
@@ -256,7 +423,6 @@ def _extract_team_from_cells(row: List[List[str]]) -> str:
         abbr = _lookup_nba_team_exact(joined)
         if abbr:
             return abbr
-        # Handle concatenated ESPN cells like "Boston CelticsBOS"
         m = re.sub(r"[A-Z]{2,4}$", "", joined).strip()
         if m and m != joined:
             abbr = _lookup_nba_team_exact(m)
@@ -266,10 +432,13 @@ def _extract_team_from_cells(row: List[List[str]]) -> str:
 
 
 def _parse_espn_nba_stat_page(html: str) -> Dict[str, Dict[str, float]]:
-    """
-    Parse ESPN NBA team/opponent stats HTML table (handles both split tables
-    and single combined table) into {TEAM_ABBR: {'pts', 'fg_pct', 'tpm', 'reb', 'ast'}}.
-    """
+    """Extract 30-team stats from ESPN page via __espnfitt__ JSON first, then HTML tables."""
+    fitt = _extract_espnfitt_json(html)
+    if fitt:
+        fitt_parsed = _parse_espnfitt_nba_stats(fitt)
+        if len(fitt_parsed) >= 25:
+            return fitt_parsed
+
     parser = _SimpleTableParser()
     try:
         parser.feed(html)
@@ -282,47 +451,39 @@ def _parse_espn_nba_stat_page(html: str) -> Dict[str, Dict[str, float]]:
     combined_out: Dict[str, Dict[str, float]] = {}
 
     for tbl in parser.tables:
-        # Locate header row containing PTS, REB, AST
         hdr_idx = -1
         headers: List[str] = []
-        for idx, row in enumerate(tbl[:4]):
-            flat = [" ".join(c).strip().upper() for c in row]
-            if "PTS" in flat and "REB" in flat and "AST" in flat:
+        for idx, row in enumerate(tbl[:5]):
+            flat = [c[-1].strip().upper() if c else "" for c in row]
+            if ("PTS" in flat and ("REB" in flat or "AST" in flat or "FG%" in flat)) or (
+                "REB" in flat and "AST" in flat
+            ):
                 hdr_idx = idx
                 headers = flat
                 break
 
         if hdr_idx != -1:
             data_rows = tbl[hdr_idx + 1:]
-            # Check if this is a single combined table (team name + stats in same row)
             sample_teams = [_extract_team_from_cells(r) for r in data_rows[:5]]
             if sum(1 for t in sample_teams if t) >= 3:
                 for r in data_rows:
                     abbr = _extract_team_from_cells(r)
                     if not abbr:
                         continue
-                    vals = [" ".join(c).strip() for c in r]
-                    # Align right-side numeric columns if leading rank column shifts index
+                    vals = [c[-1].strip() if c else "" for c in r]
                     offset = len(vals) - len(headers)
                     row_map = {
                         headers[i]: _parse_float(vals[i + offset])
                         for i in range(len(headers))
                         if 0 <= i + offset < len(vals)
                     }
-                    combined_out[abbr] = {
-                        "pts": round(row_map.get("PTS", 0.0), 1),
-                        "fg_pct": round(row_map.get("FG%", 0.0), 1),
-                        "tpm": round(row_map.get("3PM", 0.0), 1),
-                        "reb": round(row_map.get("REB", 0.0), 1),
-                        "ast": round(row_map.get("AST", 0.0), 1),
-                    }
+                    combined_out[abbr] = _extract_stat_bundle(row_map)
                 if len(combined_out) >= 25:
                     return combined_out
             else:
                 stat_headers = headers
-                stat_rows = [[" ".join(c).strip() for c in r] for r in data_rows]
+                stat_rows = [[c[-1].strip() if c else "" for c in r] for r in data_rows]
         else:
-            # Check if this is ESPN's left fixed team-names table
             found_teams = [t for r in tbl if (t := _extract_team_from_cells(r))]
             if len(found_teams) >= 25:
                 team_rows = found_teams
@@ -334,16 +495,24 @@ def _parse_espn_nba_stat_page(html: str) -> Dict[str, Dict[str, float]]:
                 stat_headers[i]: _parse_float(vals[i])
                 for i in range(min(len(stat_headers), len(vals)))
             }
-            out[abbr] = {
-                "pts": round(row_map.get("PTS", 0.0), 1),
-                "fg_pct": round(row_map.get("FG%", 0.0), 1),
-                "tpm": round(row_map.get("3PM", 0.0), 1),
-                "reb": round(row_map.get("REB", 0.0), 1),
-                "ast": round(row_map.get("AST", 0.0), 1),
-            }
+            out[abbr] = _extract_stat_bundle(row_map)
         return out
 
     return combined_out
+
+
+def _stats_are_distinct(a: Dict[str, Dict[str, float]], b: Dict[str, Dict[str, float]]) -> bool:
+    """Guard against an opponent endpoint silently returning identical own-team numbers."""
+    shared = list(set(a.keys()) & set(b.keys()))[:5]
+    if not shared:
+        return True
+    diffs = sum(
+        1
+        for t in shared
+        if abs(a[t].get("pts", 0) - b[t].get("pts", 0)) > 0.2
+        or abs(a[t].get("reb", 0) - b[t].get("reb", 0)) > 0.2
+    )
+    return diffs >= 2
 
 
 class MatchupRestEngine:
@@ -363,11 +532,13 @@ class MatchupRestEngine:
     def _get_json(self, url: str, params: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
         try:
             time.sleep(REQUEST_PAUSE_SECONDS)
-            resp = self.session.get(url, params=params, timeout=12)
+            resp = self.session.get(url, params=params, timeout=14)
             if resp.status_code != 200:
+                print(f"[MatchupRest] HTTP {resp.status_code} (JSON) for {url}")
                 return None
             return resp.json()
-        except (requests.RequestException, ValueError):
+        except (requests.RequestException, ValueError) as exc:
+            print(f"[MatchupRest] JSON error for {url}: {exc}")
             return None
 
     def _get_text(self, url: str) -> Optional[str]:
@@ -375,9 +546,11 @@ class MatchupRestEngine:
             time.sleep(REQUEST_PAUSE_SECONDS)
             resp = self.session.get(url, timeout=14)
             if resp.status_code != 200:
+                print(f"[MatchupRest] HTTP {resp.status_code} (HTML) for {url}")
                 return None
             return resp.text
-        except requests.RequestException:
+        except requests.RequestException as exc:
+            print(f"[MatchupRest] HTML error for {url}: {exc}")
             return None
 
     # ------------------------------------------------------------------
@@ -452,7 +625,10 @@ class MatchupRestEngine:
         ):
             return bucket["teams"]
 
-        # Baseline from ESPN Standings JSON (guaranteed PPG & Opp PPG)
+        today_et = datetime.now(ET_TZ).date()
+        nba_season = str(today_et.year + 1 if today_et.month >= 9 else today_et.year)
+
+        # 1. Baseline from ESPN Standings JSON (guaranteed PPG & Opp PPG)
         raw_teams: Dict[str, Dict[str, float]] = {}
         standings = self._get_json("https://site.api.espn.com/apis/v2/sports/basketball/nba/standings")
         if standings:
@@ -483,13 +659,42 @@ class MatchupRestEngine:
                         _extract_entries(item)
             _extract_entries(standings)
 
-        # Stat-specific opponent-allowed metrics (REB, AST, 3PM, Opp FG%, Opp PTS)
-        opp_html = self._get_text("https://www.espn.com/nba/stats/team/_/view/opponent")
-        opp_parsed = _parse_espn_nba_stat_page(opp_html) if opp_html else {}
+        # 2. Pure JSON: ESPN byteam endpoint for own-team shooting/stats
+        byteam_url = "https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/statistics/byteam"
+        own_json = self._get_json(
+            byteam_url,
+            params={
+                "region": "us", "lang": "en", "contentorigin": "espn",
+                "season": nba_season, "seasontype": "2", "limit": "50",
+            },
+        )
+        own_parsed = _parse_espn_byteam_json(own_json)
 
-        # Team own shooting metrics (Team FG% — high FG% = fewer missed shots / fewer opp rebounds)
-        own_html = self._get_text("https://www.espn.com/nba/stats/team")
-        own_parsed = _parse_espn_nba_stat_page(own_html) if own_html else {}
+        # 3. Try pure JSON opponent view first (only accept if genuinely distinct from own stats)
+        opp_parsed: Dict[str, Dict[str, float]] = {}
+        opp_json = self._get_json(
+            byteam_url,
+            params={
+                "region": "us", "lang": "en", "contentorigin": "espn",
+                "season": nba_season, "seasontype": "2", "view": "opponent", "limit": "50",
+            },
+        )
+        cand_opp = _parse_espn_byteam_json(opp_json)
+        if len(cand_opp) >= 25 and _stats_are_distinct(cand_opp, own_parsed):
+            opp_parsed = cand_opp
+
+        # 4. Fallback to ESPN opponent stats page (__espnfitt__ JSON -> HTML tables)
+        if len(opp_parsed) < 25:
+            opp_html = self._get_text("https://www.espn.com/nba/stats/team/_/view/opponent")
+            if opp_html:
+                opp_parsed = _parse_espn_nba_stat_page(opp_html)
+
+        if len(own_parsed) < 25:
+            own_html = self._get_text("https://www.espn.com/nba/stats/team")
+            if own_html:
+                own_parsed = _parse_espn_nba_stat_page(own_html)
+
+        print(f"[MatchupRest] NBA stats loaded: standings={len(raw_teams)}, own={len(own_parsed)}, opp={len(opp_parsed)}")
 
         all_abbrs = set(raw_teams.keys()) | set(opp_parsed.keys())
         if not all_abbrs:
@@ -522,13 +727,11 @@ class MatchupRestEngine:
             for idx, t in enumerate(ordered, start=1):
                 merged[t][rank_key] = idx
 
-        # Rank 1 = stingiest defense (lowest allowed); Rank 30 = leakiest
         _assign_ranks("opp_ppg", "def_rank", reverse=False)
         _assign_ranks("opp_fg_pct", "opp_fg_rank", reverse=False)
         _assign_ranks("opp_3pm", "opp_3pm_rank", reverse=False)
         _assign_ranks("opp_reb", "opp_reb_rank", reverse=False)
         _assign_ranks("opp_ast", "opp_ast_rank", reverse=False)
-        # Rank 1 = highest-scoring pace environment / highest own FG% (fewest misses)
         _assign_ranks("total_env", "env_rank", reverse=True)
         _assign_ranks("team_fg_pct", "team_fg_rank", reverse=True)
 
@@ -585,7 +788,7 @@ class MatchupRestEngine:
         return result
 
     def _ensure_nhl_team_stats(self, gdate: date) -> Dict[str, Dict[str, Any]]:
-        """Pull NHL Shots For/G and Shots Against/G for all 32 teams (cached 12h)."""
+        """Pull NHL Shots For/G and Shots Against/G using pre-encoded Cayenne URL."""
         now = time.time()
         bucket = self.cache.get("nhl_team_stats", {})
         if (
@@ -596,14 +799,13 @@ class MatchupRestEngine:
             return bucket["teams"]
 
         season_id = f"{gdate.year}{gdate.year + 1}" if gdate.month >= 9 else f"{gdate.year - 1}{gdate.year}"
-        data = self._get_json(
-            "https://api.nhle.com/stats/rest/en/team/summary",
-            params={
-                "cayenneExp": f"seasonId={season_id} and gameTypeId=2",
-                "limit": "50",
-            },
+        url = (
+            "https://api.nhle.com/stats/rest/en/team/summary"
+            f"?cayenneExp=seasonId={season_id}%20and%20gameTypeId=2&limit=50"
         )
+        data = self._get_json(url)
         rows = data.get("data", []) if isinstance(data, dict) else []
+        print(f"[MatchupRest] NHL team summary rows={len(rows)} for season={season_id}")
         if not rows:
             return bucket.get("teams", {})
 
@@ -624,9 +826,7 @@ class MatchupRestEngine:
                 }
 
         if len(teams) >= 25:
-            # sf_rank #1 = highest Shots For/G (great for opposing goalie Saves Over)
             sf_order = sorted(teams.keys(), key=lambda t: teams[t]["sf_pg"], reverse=True)
-            # sa_rank #1 = highest Shots Against/G / leakiest shot D (great for skater SOG Over)
             sa_order = sorted(teams.keys(), key=lambda t: teams[t]["sa_pg"], reverse=True)
             for t in teams:
                 teams[t]["sf_rank"] = sf_order.index(t) + 1
@@ -798,7 +998,6 @@ class MatchupRestEngine:
         is_road = (is_home is False)
         is_altitude_road = is_road and (opp_abbr in ALTITUDE_TEAMS)
 
-        # --- Rest & Altitude Scoring ---
         if rest["is_b2b"] and is_altitude_road:
             if side_l == "over":
                 score_delta -= 14
@@ -839,7 +1038,6 @@ class MatchupRestEngine:
                 score_delta -= 4
                 flags.append(f"Opp {opp_abbr} on B2B (tired D)")
 
-        # --- Stat-Specific Opponent Matchup Evaluation ---
         opp = ranks.get(opp_abbr) or {}
         stat_key = NBA_MARKET_TO_STAT.get(mkt_l, "")
 
@@ -874,7 +1072,6 @@ class MatchupRestEngine:
             elif stat_key == "REB":
                 if opp.get("opp_reb_rank"):
                     _score_rank(opp.get("opp_reb_rank"), "REB", f"{opp.get('opp_reb', 0)} allowed", strong_pts=7)
-                # High opponent own FG% = fewer missed shots = fewer defensive rebound chances
                 tfg_r = opp.get("team_fg_rank")
                 if tfg_r and tfg_r <= 5:
                     if side_l == "under":
@@ -955,7 +1152,6 @@ class MatchupRestEngine:
         flags: List[str] = []
         goalie_status = "N/A"
 
-        # --- NHL Confirmed Starting Goalie Gate ---
         if mkt_l in GOALIE_MARKETS:
             goalies = self._fetch_dailyfaceoff_goalies()
             starter = goalies.get(team_abbr)
@@ -993,7 +1189,6 @@ class MatchupRestEngine:
                     gate = "DOWNGRADE_YELLOW"
                     flags.append(f"⚠️ Goalie {starter['status'].title()} (Hold until confirmed)")
 
-            # Opponent Shot Volume (SF/G) for Goalie Saves
             if opp_st.get("sf_rank"):
                 sfr = opp_st["sf_rank"]
                 sf_pg = opp_st["sf_pg"]
@@ -1012,7 +1207,6 @@ class MatchupRestEngine:
                         score_delta -= 8
                         flags.append(f"⚠️ Low-Vol Opp: {opp_abbr} #{sfr} SF ({sf_pg}/g)")
 
-        # --- Opponent Shot Suppression (SA/G) for Skater SOG ---
         if mkt_l in SOG_MARKETS and opp_st.get("sa_rank"):
             sar = opp_st["sa_rank"]
             sa_pg = opp_st["sa_pg"]
@@ -1031,7 +1225,6 @@ class MatchupRestEngine:
                     score_delta -= 8
                     flags.append(f"⚠️ Stingy Shot D: {opp_abbr} #{sar} SA ({sa_pg}/g)")
 
-        # --- NHL Rest / Fatigue Context ---
         if rest["is_b2b"]:
             if side_l == "over" and mkt_l not in GOALIE_MARKETS:
                 score_delta -= 5
