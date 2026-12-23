@@ -6,7 +6,10 @@
       "date": "2026-12-23",
       "sport": "nba",
       "matchup": "CHA@ORL",
-      "teams": ["CHA", "ORL"],
+      "teams": [
+        "CHA",
+        "ORL"
+      ],
       "player": "Kevin Porter Jr.",
       "note": "U2.5 Ast @ +140",
       "added_at": "2026-12-22T18:50:00-05:00"
@@ -15,10 +18,25 @@
       "date": "2026-12-23",
       "sport": "nba",
       "matchup": "POR@BOS",
-      "teams": ["POR", "BOS"],
+      "teams": [
+        "POR",
+        "BOS"
+      ],
       "player": "Toumani Camara",
       "note": "U4.5 Reb @ +104 (FD)",
       "added_at": "2026-12-22T19:05:00-05:00"
+    },
+    {
+      "date": "2026-12-23",
+      "sport": "nba",
+      "matchup": "SAS@BKN",
+      "teams": [
+        "SAS",
+        "BKN"
+      ],
+      "player": "Trey Murphy III",
+      "note": "U20.5 P+R @ -105",
+      "added_at": "2026-12-23T18:02:52-05:00"
     }
   ]
 }
