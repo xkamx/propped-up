@@ -48,6 +48,8 @@ jobs:
           ACTIVE_BANKROLL: ${{ vars.ACTIVE_BANKROLL }}
           TEST_PING: ${{ inputs.send_test_notification }}
           FORCE_RUN: ${{ inputs.force_run_now }}
+          SCANNER_CACHE_DIR: state
+
         run: python scanner.py
 
       - name: Save state & 12h NBA stats cache
