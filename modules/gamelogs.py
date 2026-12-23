@@ -2,6 +2,7 @@
 modules/gamelogs.py
 Module 1 of Scanner V2.5: L10/L5 Game-Log Floor, Volatility, & Minutes-Shift Engine
 - Covers NBA (PTS/REB/AST/3PM/combos), NHL (SOG & Goalie Saves), and NFL (Pass/Rush/Rec)
+- Fixed ESPN NFL byathlete categories (offense:receiving / offense:rushing / offense:passing)
 - Detects L3 vs. L10 NBA minutes spikes/drops (+/- 5.0 MPG) to catch role shifts & caps
 - Unified hyphen-safe normalization (fixes KAT, SGA, NAW, KCP matching)
 Zero API keys and zero extra pip dependencies. Persists caches inside SCANNER_CACHE_DIR.
@@ -60,7 +61,7 @@ NFL_MARKETS: Dict[str, str] = {
 
 
 def normalize_name(name: str) -> str:
-    """Unified hyphen-safe normalization identical to scanner.py & Patches 1-2."""
+    """Unified hyphen-safe normalization identical to scanner.py & injury_vacuum.py."""
     if not name:
         return ""
     nfkd = unicodedata.normalize("NFKD", name)
@@ -156,7 +157,6 @@ class GameLogEngine:
 
     def save_caches(self) -> None:
         if self._dirty_logs:
-            # Prune player logs older than 24h so cache stays lean
             now = time.time()
             players = self.logs_cache.get("players", {})
             for k in list(players.keys()):
@@ -174,9 +174,11 @@ class GameLogEngine:
             time.sleep(REQUEST_PAUSE_SECONDS)
             resp = self.session.get(url, params=params, timeout=14)
             if resp.status_code != 200:
+                print(f"[GameLogs] HTTP {resp.status_code} for {url} params={params}")
                 return None
             return resp.json()
-        except (requests.RequestException, ValueError):
+        except (requests.RequestException, ValueError) as exc:
+            print(f"[GameLogs] Error for {url}: {exc}")
             return None
 
     # ------------------------------------------------------------------
@@ -235,12 +237,13 @@ class GameLogEngine:
 
         url = "https://site.web.api.espn.com/apis/common/v3/sports/football/nfl/statistics/byathlete"
         found: Dict[str, str] = dict(existing)
+        # ESPN NFL v3 requires prefixed 'offense:*' categories (bare names return HTTP 400)
         queries = [
-            ("receiving", "receiving.receivingYards:desc", 3),
-            ("rushing", "rushing.rushingYards:desc", 2),
-            ("passing", "passing.passingYards:desc", 1),
+            ("offense:receiving", 3),
+            ("offense:rushing", 2),
+            ("offense:passing", 1),
         ]
-        for cat_slug, sort_expr, max_pages in queries:
+        for cat_slug, max_pages in queries:
             for page in range(1, max_pages + 1):
                 data = self._get_json(
                     url,
@@ -253,7 +256,6 @@ class GameLogEngine:
                         "category": cat_slug,
                         "limit": "100",
                         "page": str(page),
-                        "sort": sort_expr,
                     },
                 )
                 if not isinstance(data, dict):
@@ -358,7 +360,6 @@ class GameLogEngine:
         seen_eids: set[str] = set()
 
         season_types = payload.get("seasonTypes") or []
-        # Prefer regular season / postseason blocks with actual played events
         for st in season_types:
             st_name = str(st.get("displayName") or "").lower()
             if "preseason" in st_name:
@@ -408,7 +409,7 @@ class GameLogEngine:
 
             mins = _parse_minutes(s_by_name.get("minutes", s_by_lbl.get("MIN")))
             if mins <= 0.0:
-                continue  # Skip DNP / 0-minute appearances
+                continue
 
             pts = _parse_float(s_by_name.get("points", s_by_lbl.get("PTS")))
             reb = _parse_float(s_by_name.get("rebounds", s_by_lbl.get("REB")))
@@ -522,7 +523,6 @@ class GameLogEngine:
                 sa = _parse_float(g.get("shotsAgainst"))
                 ga = _parse_float(g.get("goalsAgainst"))
                 started = g.get("gamesStarted")
-                # Skip brief relief appearances so starter save floor isn't polluted
                 if started == 0 and sa < 10.0:
                     continue
                 if sa <= 0.0 and toi <= 0.0:
@@ -557,7 +557,7 @@ class GameLogEngine:
         sport: str,
         player_name: str,
         market: str,
-        side: str,               # "over" or "under"
+        side: str,
         line: float,
         ev_pct: float,
         is_home: Optional[bool] = None,
@@ -613,7 +613,6 @@ class GameLogEngine:
         gate = "PASS"
         reasons: List[str] = []
 
-        # --- Hit-Rate Scoring & Weak-Floor Guardrail ---
         if l10_pct >= 80:
             score_delta += 10
         elif l10_pct >= 70:
@@ -633,14 +632,12 @@ class GameLogEngine:
         elif l10_pct < 50 and l5_pct <= 40:
             score_delta -= 6
 
-        # --- Median-vs-Line Alignment ---
         margin = (med - line) if side_l == "over" else (line - med)
         if margin >= 1.5 or (line >= 10.0 and margin >= line * 0.12):
             score_delta += 3
         elif margin <= -1.5 or (line >= 10.0 and margin <= -line * 0.12):
             score_delta -= 4
 
-        # --- Home / Road Split Context ---
         split_str = ""
         if is_home is not None:
             split_games = [g for g in valid_games[:15] if g.get("is_home") is is_home]
@@ -654,7 +651,7 @@ class GameLogEngine:
                 elif sp_pct <= 25:
                     score_delta -= 3
 
-        # --- NBA L3 vs. L10 Minutes-Shift Detector ---
+        # NBA L3 vs. L10 Minutes-Shift Detector
         min_str = ""
         l10_mpg = l3_mpg = min_diff = 0.0
         if sport_l == "nba":
