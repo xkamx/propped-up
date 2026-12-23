@@ -1,10 +1,11 @@
 """
 modules/matchup_rest.py
-Module 3 of Scanner V2.5: Stat-Specific NBA/NHL Matchups, Rest/B2B/Altitude, & NHL Goalie Gate
-- Stat-specific NBA opponent defense ranks (PTS, REB, AST, 3PM, Opp FG%, & Opp Own FG%)
-  via ESPN byteam JSON + embedded __espnfitt__ JSON + resilient HTML fallback
-- NHL team Shots For / Shots Against per game via pre-encoded api.nhle.com Cayenne URL
-- Unified hyphen-safe & accent-safe normalization (fixes KAT/SGA/Montréal matching)
+Module 3 of Scanner V2.5: Pure-JSON Stat-Specific NBA/NHL Matchups, Rest/B2B/Altitude, & NHL Goalie Gate
+- NBA Stat-D (Opp PTS, REB, AST, 3PM, Opp FG%, & Own FG%): computed from ESPN site.api.espn.com
+  completed scoreboard JSON over the trailing 25 days (zero www.espn.com HTML scraping / zero 202 blocks)
+- NHL Shot-D (Shots For/G & Shots Against/G): computed from api-web.nhle.com /v1/standings/now
+  + /v1/club-stats/{TEAM}/now (bypasses api.nhle.com/stats/rest HTTP 400 completely)
+- Unified hyphen-safe & accent-safe normalization
 Zero API keys and zero extra pip dependencies. Persists caches inside SCANNER_CACHE_DIR.
 """
 
@@ -16,7 +17,6 @@ import re
 import time
 import unicodedata
 from datetime import date, datetime, timedelta
-from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 from zoneinfo import ZoneInfo
@@ -26,19 +26,16 @@ import requests
 CACHE_DIR = Path(os.getenv("SCANNER_CACHE_DIR", "cache"))
 MATCHUP_CACHE_PATH = CACHE_DIR / "matchup_rest_cache.json"
 
-STATS_SCHEMA_VERSION = 3
+STATS_SCHEMA_VERSION = 4
 STANDINGS_TTL_SECONDS = 12 * 3600   # Refresh NBA/NHL team stat ranks every 12h
 SCHEDULE_TTL_SECONDS = 12 * 3600    # Refresh schedule/rest windows every 12h
 GOALIE_TTL_SECONDS = 15 * 60        # Refresh NHL goalie confirmations every 15m
-REQUEST_PAUSE_SECONDS = 0.30
+REQUEST_PAUSE_SECONDS = 0.20
 
 ET_TZ = ZoneInfo("America/New_York")
 
 HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-    ),
+    "User-Agent": "Mozilla/5.0 (compatible; PropScannerV25/2.5)",
     "Accept": "application/json,text/html;q=0.9,*/*;q=0.8",
 }
 
@@ -150,22 +147,12 @@ def normalize_name(name: str) -> str:
     return " ".join(tokens)
 
 
-def _lookup_nba_team_exact(team_raw: str) -> str:
+def normalize_nba_team(team_raw: str) -> str:
     if not team_raw:
         return ""
     key = re.sub(r"[^A-Z0-9\s]", "", _strip_accents(str(team_raw)).upper()).strip()
     key = re.sub(r"\s+", " ", key)
-    return NBA_TEAM_ALIASES.get(key, "")
-
-
-def normalize_nba_team(team_raw: str) -> str:
-    exact = _lookup_nba_team_exact(team_raw)
-    if exact:
-        return exact
-    if not team_raw:
-        return ""
-    key = re.sub(r"[^A-Z0-9\s]", "", _strip_accents(str(team_raw)).upper()).strip()
-    return key[:3]
+    return NBA_TEAM_ALIASES.get(key, key[:3])
 
 
 def normalize_nhl_team(team_raw: str) -> str:
@@ -185,10 +172,19 @@ def _parse_date(game_date: Optional[str]) -> date:
     return datetime.now(ET_TZ).date()
 
 
-def _parse_float(val: Any) -> float:
+def _parse_float(val: Any, take_first_if_dash: bool = False) -> float:
+    if val is None:
+        return 0.0
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).replace(",", "").replace("%", "").strip()
+    if not s or s in ("--", "-", "N/A"):
+        return 0.0
+    if take_first_if_dash and "-" in s and not s.startswith("-"):
+        s = s.split("-", 1)[0].strip()
     try:
-        return float(str(val).replace(",", "").replace("%", "").strip())
-    except (ValueError, TypeError):
+        return float(s)
+    except ValueError:
         return 0.0
 
 
@@ -206,313 +202,44 @@ def _save_json(path: Path, data: Dict[str, Any]) -> None:
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
-# ----------------------------------------------------------------------
-# ESPN NBA Team Stat Extractors (byteam JSON + __espnfitt__ + HTML)
-# ----------------------------------------------------------------------
-def _extract_stat_bundle(stat_map: Dict[str, float]) -> Dict[str, float]:
-    """Normalize ESPN stat names/labels into {'pts', 'fg_pct', 'tpm', 'reb', 'ast'}."""
-    low = {k.lower().strip(): v for k, v in stat_map.items()}
-    pts = low.get("avgpoints") or low.get("pts") or low.get("points") or 0.0
-    fg_pct = low.get("fieldgoalpct") or low.get("fg%") or low.get("fgp") or 0.0
-    tpm = (
-        low.get("avgthreepointfieldgoalsmade")
-        or low.get("threepointfieldgoalsmade")
-        or low.get("3pm")
-        or 0.0
+def _extract_comp_box_stats(comp: Dict[str, Any]) -> Optional[Dict[str, float]]:
+    """Extract team game box stats from an ESPN scoreboard competitor object."""
+    stats_list = comp.get("statistics") or []
+    if not stats_list:
+        return None
+
+    by_key: Dict[str, Any] = {}
+    for st in stats_list:
+        val = st.get("displayValue")
+        if val is None:
+            val = st.get("value")
+        for kfield in ("name", "abbreviation", "shortDisplayName"):
+            k = str(st.get(kfield) or "").strip().lower()
+            if k:
+                by_key[k] = val
+
+    pts = _parse_float(comp.get("score"))
+    reb = _parse_float(by_key.get("rebounds", by_key.get("reb")))
+    ast = _parse_float(by_key.get("assists", by_key.get("ast")))
+    fg_pct = _parse_float(by_key.get("fieldgoalpct", by_key.get("fg%")))
+
+    raw_3pm = by_key.get(
+        "threepointfieldgoalsmade",
+        by_key.get("3pm", by_key.get("threepointfieldgoalsmade-threepointfieldgoalsattempted", by_key.get("3pt"))),
     )
-    reb = low.get("avgrebounds") or low.get("reb") or low.get("rebounds") or 0.0
-    ast = low.get("avgassists") or low.get("ast") or low.get("assists") or 0.0
+    tpm = _parse_float(raw_3pm, take_first_if_dash=True)
+
+    # Require at least rebounds + assists to confirm complete box-score data
+    if reb <= 0.0 and ast <= 0.0:
+        return None
+
     return {
-        "pts": round(pts, 1),
-        "fg_pct": round(fg_pct, 1),
-        "tpm": round(tpm, 1),
-        "reb": round(reb, 1),
-        "ast": round(ast, 1),
+        "pts": pts,
+        "reb": reb,
+        "ast": ast,
+        "fg_pct": fg_pct,
+        "tpm": tpm,
     }
-
-
-def _parse_espn_byteam_json(data: Any) -> Dict[str, Dict[str, float]]:
-    """Parse ESPN site.web.api.espn.com .../nba/statistics/byteam JSON payload."""
-    if not isinstance(data, dict):
-        return {}
-
-    cat_names: Dict[str, List[str]] = {}
-    cat_labels: Dict[str, List[str]] = {}
-    for cat in data.get("categories") or []:
-        cname = str(cat.get("name") or "").lower()
-        cat_names[cname] = [str(n) for n in (cat.get("names") or [])]
-        cat_labels[cname] = [str(lb) for lb in (cat.get("labels") or [])]
-
-    entries = data.get("teams") or data.get("entries") or []
-    out: Dict[str, Dict[str, float]] = {}
-
-    for entry in entries:
-        t_obj = entry.get("team") or entry
-        raw_t = (
-            t_obj.get("abbreviation")
-            or t_obj.get("displayName")
-            or t_obj.get("shortDisplayName")
-            or ""
-        )
-        abbr = _lookup_nba_team_exact(raw_t)
-        if not abbr:
-            continue
-
-        stat_map: Dict[str, float] = {}
-        for ecat in entry.get("categories") or []:
-            cname = str(ecat.get("name") or "").lower()
-            vals = ecat.get("values") or ecat.get("totals") or []
-            names = cat_names.get(cname, [])
-            labels = cat_labels.get(cname, [])
-            for idx, v in enumerate(vals):
-                fv = _parse_float(v)
-                if idx < len(names) and names[idx]:
-                    stat_map[names[idx]] = fv
-                if idx < len(labels) and labels[idx]:
-                    stat_map[labels[idx]] = fv
-
-        bundle = _extract_stat_bundle(stat_map)
-        if bundle["pts"] > 0 or bundle["reb"] > 0 or bundle["ast"] > 0:
-            out[abbr] = bundle
-
-    return out
-
-
-def _extract_espnfitt_json(html: str) -> Optional[Dict[str, Any]]:
-    marker = re.search(r"window\[['\"]__espnfitt__['\"]\]\s*=\s*", html)
-    if not marker:
-        return None
-    try:
-        obj, _ = json.JSONDecoder().raw_decode(html, marker.end())
-        return obj if isinstance(obj, dict) else None
-    except Exception:
-        return None
-
-
-def _parse_espnfitt_nba_stats(payload: Dict[str, Any]) -> Dict[str, Dict[str, float]]:
-    """Walk ESPN's embedded __espnfitt__ JSON for the 30-team stats table."""
-    best: Dict[str, Dict[str, float]] = {}
-
-    def _walk(node: Any) -> None:
-        nonlocal best
-        if len(best) >= 28:
-            return
-        if isinstance(node, dict):
-            rows = None
-            for rk in ("teams", "teamStats", "rows", "entries"):
-                cand = node.get(rk)
-                if isinstance(cand, list) and 25 <= len(cand) <= 35:
-                    rows = cand
-                    break
-
-            if rows is not None:
-                col_keys: List[str] = []
-                for hk in ("headers", "columns", "labels", "names", "stats"):
-                    hcand = node.get(hk)
-                    if isinstance(hcand, list) and hcand:
-                        for h in hcand:
-                            if isinstance(h, dict):
-                                col_keys.append(str(h.get("name") or h.get("label") or h.get("displayName") or ""))
-                            elif isinstance(h, str):
-                                col_keys.append(h)
-                        if any(k.upper() in ("PTS", "REB", "AST", "AVGPOINTS") for k in col_keys):
-                            break
-                        col_keys = []
-
-                parsed: Dict[str, Dict[str, float]] = {}
-                for row in rows:
-                    if not isinstance(row, dict):
-                        continue
-                    t_obj = row.get("team") if isinstance(row.get("team"), dict) else row
-                    abbr = ""
-                    for tk in ("abbreviation", "displayName", "shortDisplayName", "name", "team"):
-                        v = t_obj.get(tk) if isinstance(t_obj, dict) else None
-                        if isinstance(v, str):
-                            abbr = _lookup_nba_team_exact(v)
-                            if abbr:
-                                break
-                    if not abbr:
-                        continue
-
-                    stat_map: Dict[str, float] = {}
-                    raw_stats = row.get("stats") or row.get("values") or []
-                    if isinstance(raw_stats, list):
-                        if raw_stats and isinstance(raw_stats[0], dict):
-                            for s in raw_stats:
-                                val = _parse_float(s.get("value", s.get("displayValue")))
-                                for sk in ("name", "label", "abbreviation"):
-                                    if s.get(sk):
-                                        stat_map[str(s[sk])] = val
-                        elif col_keys and len(raw_stats) >= len(col_keys):
-                            offset = len(raw_stats) - len(col_keys)
-                            for i, ck in enumerate(col_keys):
-                                if ck:
-                                    stat_map[ck] = _parse_float(raw_stats[i + offset])
-                    elif isinstance(raw_stats, dict):
-                        for k, v in raw_stats.items():
-                            stat_map[str(k)] = _parse_float(v)
-
-                    bundle = _extract_stat_bundle(stat_map)
-                    if bundle["reb"] > 0 or bundle["ast"] > 0 or bundle["fg_pct"] > 0:
-                        parsed[abbr] = bundle
-
-                if len(parsed) > len(best):
-                    best = parsed
-
-            for v in node.values():
-                _walk(v)
-        elif isinstance(node, list):
-            for item in node:
-                _walk(item)
-
-    _walk(payload)
-    return best
-
-
-class _SimpleTableParser(HTMLParser):
-    """Lightweight stdlib HTML table extractor (captures text + img alt / anchor title)."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.tables: List[List[List[List[str]]]] = []
-        self._table: Optional[List[List[List[str]]]] = None
-        self._row: Optional[List[List[str]]] = None
-        self._cell: Optional[List[str]] = None
-
-    def handle_starttag(self, tag: str, attrs: Any) -> None:
-        t = tag.lower()
-        if t == "table":
-            self._table = []
-        elif t == "tr" and self._table is not None:
-            self._row = []
-        elif t in ("td", "th") and self._row is not None:
-            self._cell = []
-        elif self._cell is not None and t in ("img", "a"):
-            for k, v in attrs:
-                if k in ("alt", "title") and v and v.strip():
-                    self._cell.append(v.strip())
-
-    def handle_endtag(self, tag: str) -> None:
-        t = tag.lower()
-        if t in ("td", "th") and self._cell is not None and self._row is not None:
-            self._row.append([p for p in self._cell if p])
-            self._cell = None
-        elif t == "tr" and self._row is not None and self._table is not None:
-            if self._row:
-                self._table.append(self._row)
-            self._row = None
-        elif t == "table" and self._table is not None:
-            if self._table:
-                self.tables.append(self._table)
-            self._table = None
-
-    def handle_data(self, data: str) -> None:
-        if self._cell is not None:
-            s = data.strip()
-            if s:
-                self._cell.append(s)
-
-
-def _extract_team_from_cells(row: List[List[str]]) -> str:
-    for cell_parts in row:
-        for part in cell_parts:
-            abbr = _lookup_nba_team_exact(part)
-            if abbr:
-                return abbr
-        joined = " ".join(cell_parts)
-        abbr = _lookup_nba_team_exact(joined)
-        if abbr:
-            return abbr
-        m = re.sub(r"[A-Z]{2,4}$", "", joined).strip()
-        if m and m != joined:
-            abbr = _lookup_nba_team_exact(m)
-            if abbr:
-                return abbr
-    return ""
-
-
-def _parse_espn_nba_stat_page(html: str) -> Dict[str, Dict[str, float]]:
-    """Extract 30-team stats from ESPN page via __espnfitt__ JSON first, then HTML tables."""
-    fitt = _extract_espnfitt_json(html)
-    if fitt:
-        fitt_parsed = _parse_espnfitt_nba_stats(fitt)
-        if len(fitt_parsed) >= 25:
-            return fitt_parsed
-
-    parser = _SimpleTableParser()
-    try:
-        parser.feed(html)
-    except Exception:
-        return {}
-
-    team_rows: List[str] = []
-    stat_headers: List[str] = []
-    stat_rows: List[List[str]] = []
-    combined_out: Dict[str, Dict[str, float]] = {}
-
-    for tbl in parser.tables:
-        hdr_idx = -1
-        headers: List[str] = []
-        for idx, row in enumerate(tbl[:5]):
-            flat = [c[-1].strip().upper() if c else "" for c in row]
-            if ("PTS" in flat and ("REB" in flat or "AST" in flat or "FG%" in flat)) or (
-                "REB" in flat and "AST" in flat
-            ):
-                hdr_idx = idx
-                headers = flat
-                break
-
-        if hdr_idx != -1:
-            data_rows = tbl[hdr_idx + 1:]
-            sample_teams = [_extract_team_from_cells(r) for r in data_rows[:5]]
-            if sum(1 for t in sample_teams if t) >= 3:
-                for r in data_rows:
-                    abbr = _extract_team_from_cells(r)
-                    if not abbr:
-                        continue
-                    vals = [c[-1].strip() if c else "" for c in r]
-                    offset = len(vals) - len(headers)
-                    row_map = {
-                        headers[i]: _parse_float(vals[i + offset])
-                        for i in range(len(headers))
-                        if 0 <= i + offset < len(vals)
-                    }
-                    combined_out[abbr] = _extract_stat_bundle(row_map)
-                if len(combined_out) >= 25:
-                    return combined_out
-            else:
-                stat_headers = headers
-                stat_rows = [[c[-1].strip() if c else "" for c in r] for r in data_rows]
-        else:
-            found_teams = [t for r in tbl if (t := _extract_team_from_cells(r))]
-            if len(found_teams) >= 25:
-                team_rows = found_teams
-
-    if len(team_rows) >= 25 and stat_headers and len(stat_rows) >= len(team_rows):
-        out: Dict[str, Dict[str, float]] = {}
-        for abbr, vals in zip(team_rows, stat_rows):
-            row_map = {
-                stat_headers[i]: _parse_float(vals[i])
-                for i in range(min(len(stat_headers), len(vals)))
-            }
-            out[abbr] = _extract_stat_bundle(row_map)
-        return out
-
-    return combined_out
-
-
-def _stats_are_distinct(a: Dict[str, Dict[str, float]], b: Dict[str, Dict[str, float]]) -> bool:
-    """Guard against an opponent endpoint silently returning identical own-team numbers."""
-    shared = list(set(a.keys()) & set(b.keys()))[:5]
-    if not shared:
-        return True
-    diffs = sum(
-        1
-        for t in shared
-        if abs(a[t].get("pts", 0) - b[t].get("pts", 0)) > 0.2
-        or abs(a[t].get("reb", 0) - b[t].get("reb", 0)) > 0.2
-    )
-    return diffs >= 2
 
 
 class MatchupRestEngine:
@@ -529,9 +256,15 @@ class MatchupRestEngine:
             _save_json(MATCHUP_CACHE_PATH, self.cache)
             self._dirty = False
 
-    def _get_json(self, url: str, params: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    def _get_json(
+        self,
+        url: str,
+        params: Optional[Dict[str, Any]] = None,
+        pause: float = REQUEST_PAUSE_SECONDS,
+    ) -> Optional[Dict[str, Any]]:
         try:
-            time.sleep(REQUEST_PAUSE_SECONDS)
+            if pause > 0:
+                time.sleep(pause)
             resp = self.session.get(url, params=params, timeout=14)
             if resp.status_code != 200:
                 print(f"[MatchupRest] HTTP {resp.status_code} (JSON) for {url}")
@@ -613,8 +346,84 @@ class MatchupRestEngine:
         }
 
     # ------------------------------------------------------------------
-    # 2. NBA Stat-Specific Team Defense & Shooting Ranks (12h cache)
+    # 2. NBA Stat-Specific Team Defense & Shooting Ranks (Pure JSON, 12h)
     # ------------------------------------------------------------------
+    def _aggregate_nba_scoreboard_window(self, days_back: int = 25) -> tuple[int, Dict[str, Dict[str, float]], Dict[str, Dict[str, float]]]:
+        """
+        Pull completed NBA games over the last ~25 days via site.api.espn.com scoreboard JSON
+        and compute exact rolling own & opponent-allowed averages (PTS, REB, AST, 3PM, FG%).
+        """
+        today_et = datetime.now(ET_TZ).date()
+        end_d = today_et - timedelta(days=1)
+        start_d = today_et - timedelta(days=days_back)
+        sb_url = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
+
+        events: List[Dict[str, Any]] = []
+        range_data = self._get_json(
+            sb_url,
+            params={
+                "dates": f"{start_d.strftime('%Y%m%d')}-{end_d.strftime('%Y%m%d')}",
+                "limit": "300",
+            },
+        )
+        if range_data and isinstance(range_data.get("events"), list):
+            events = range_data["events"]
+
+        # Fallback to per-day scoreboard fetches if date-range query was capped
+        if len(events) < 40:
+            events = []
+            seen_ids: Set[str] = set()
+            for offset in range(1, 17):
+                d = today_et - timedelta(days=offset)
+                day_data = self._get_json(sb_url, params={"dates": d.strftime("%Y%m%d")}, pause=0.10)
+                if not day_data:
+                    continue
+                for ev in day_data.get("events", []):
+                    eid = str(ev.get("id") or "")
+                    if eid and eid not in seen_ids:
+                        seen_ids.add(eid)
+                        events.append(ev)
+
+        own_acc: Dict[str, Dict[str, List[float]]] = {}
+        opp_acc: Dict[str, Dict[str, List[float]]] = {}
+        parsed_games = 0
+
+        for ev in events:
+            for comp in ev.get("competitions", []):
+                if not (comp.get("status") or {}).get("type", {}).get("completed"):
+                    continue
+                competitors = comp.get("competitors") or []
+                if len(competitors) != 2:
+                    continue
+
+                t0 = normalize_nba_team((competitors[0].get("team") or {}).get("abbreviation", ""))
+                t1 = normalize_nba_team((competitors[1].get("team") or {}).get("abbreviation", ""))
+                s0 = _extract_comp_box_stats(competitors[0])
+                s1 = _extract_comp_box_stats(competitors[1])
+                if not t0 or not t1 or not s0 or not s1:
+                    continue
+
+                parsed_games += 1
+                for team_a, own_s, opp_s in ((t0, s0, s1), (t1, s1, s0)):
+                    o_bucket = own_acc.setdefault(team_a, {"pts": [], "reb": [], "ast": [], "fg_pct": [], "tpm": []})
+                    d_bucket = opp_acc.setdefault(team_a, {"pts": [], "reb": [], "ast": [], "fg_pct": [], "tpm": []})
+                    for k in ("pts", "reb", "ast", "fg_pct", "tpm"):
+                        if own_s[k] > 0:
+                            o_bucket[k].append(own_s[k])
+                        if opp_s[k] > 0:
+                            d_bucket[k].append(opp_s[k])
+
+        def _avg_map(acc: Dict[str, Dict[str, List[float]]]) -> Dict[str, Dict[str, float]]:
+            out: Dict[str, Dict[str, float]] = {}
+            for t, cols in acc.items():
+                out[t] = {
+                    k: round(sum(vals) / len(vals), 1) if vals else 0.0
+                    for k, vals in cols.items()
+                }
+            return out
+
+        return parsed_games, _avg_map(own_acc), _avg_map(opp_acc)
+
     def _ensure_nba_team_ranks(self) -> Dict[str, Dict[str, Any]]:
         now = time.time()
         bucket = self.cache.get("nba_ranks", {})
@@ -625,10 +434,7 @@ class MatchupRestEngine:
         ):
             return bucket["teams"]
 
-        today_et = datetime.now(ET_TZ).date()
-        nba_season = str(today_et.year + 1 if today_et.month >= 9 else today_et.year)
-
-        # 1. Baseline from ESPN Standings JSON (guaranteed PPG & Opp PPG)
+        # 1. Full-season PPG & Opp PPG from ESPN Standings JSON
         raw_teams: Dict[str, Dict[str, float]] = {}
         standings = self._get_json("https://site.api.espn.com/apis/v2/sports/basketball/nba/standings")
         if standings:
@@ -659,42 +465,12 @@ class MatchupRestEngine:
                         _extract_entries(item)
             _extract_entries(standings)
 
-        # 2. Pure JSON: ESPN byteam endpoint for own-team shooting/stats
-        byteam_url = "https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/statistics/byteam"
-        own_json = self._get_json(
-            byteam_url,
-            params={
-                "region": "us", "lang": "en", "contentorigin": "espn",
-                "season": nba_season, "seasontype": "2", "limit": "50",
-            },
+        # 2. Rolling 25-day completed box stats (REB, AST, 3PM, Opp FG%, Own FG%) via Scoreboard JSON
+        box_games, own_parsed, opp_parsed = self._aggregate_nba_scoreboard_window(days_back=25)
+        print(
+            f"[MatchupRest] NBA stats loaded: standings={len(raw_teams)}, "
+            f"box_games={box_games}, own={len(own_parsed)}, opp={len(opp_parsed)}"
         )
-        own_parsed = _parse_espn_byteam_json(own_json)
-
-        # 3. Try pure JSON opponent view first (only accept if genuinely distinct from own stats)
-        opp_parsed: Dict[str, Dict[str, float]] = {}
-        opp_json = self._get_json(
-            byteam_url,
-            params={
-                "region": "us", "lang": "en", "contentorigin": "espn",
-                "season": nba_season, "seasontype": "2", "view": "opponent", "limit": "50",
-            },
-        )
-        cand_opp = _parse_espn_byteam_json(opp_json)
-        if len(cand_opp) >= 25 and _stats_are_distinct(cand_opp, own_parsed):
-            opp_parsed = cand_opp
-
-        # 4. Fallback to ESPN opponent stats page (__espnfitt__ JSON -> HTML tables)
-        if len(opp_parsed) < 25:
-            opp_html = self._get_text("https://www.espn.com/nba/stats/team/_/view/opponent")
-            if opp_html:
-                opp_parsed = _parse_espn_nba_stat_page(opp_html)
-
-        if len(own_parsed) < 25:
-            own_html = self._get_text("https://www.espn.com/nba/stats/team")
-            if own_html:
-                own_parsed = _parse_espn_nba_stat_page(own_html)
-
-        print(f"[MatchupRest] NBA stats loaded: standings={len(raw_teams)}, own={len(own_parsed)}, opp={len(opp_parsed)}")
 
         all_abbrs = set(raw_teams.keys()) | set(opp_parsed.keys())
         if not all_abbrs:
@@ -788,42 +564,53 @@ class MatchupRestEngine:
         return result
 
     def _ensure_nhl_team_stats(self, gdate: date) -> Dict[str, Dict[str, Any]]:
-        """Pull NHL Shots For/G and Shots Against/G using pre-encoded Cayenne URL."""
+        """
+        Pull NHL Shots For/G and Shots Against/G using api-web.nhle.com/v1/standings/now
+        + /v1/club-stats/{ABBR}/now (12h cache, avoids api.nhle.com/stats/rest HTTP 400).
+        """
         now = time.time()
         bucket = self.cache.get("nhl_team_stats", {})
         if (
             bucket.get("teams")
+            and len(bucket.get("teams", {})) >= 25
             and bucket.get("schema_v") == STATS_SCHEMA_VERSION
             and (now - bucket.get("ts", 0) < STANDINGS_TTL_SECONDS)
         ):
             return bucket["teams"]
 
-        season_id = f"{gdate.year}{gdate.year + 1}" if gdate.month >= 9 else f"{gdate.year - 1}{gdate.year}"
-        url = (
-            "https://api.nhle.com/stats/rest/en/team/summary"
-            f"?cayenneExp=seasonId={season_id}%20and%20gameTypeId=2&limit=50"
-        )
-        data = self._get_json(url)
-        rows = data.get("data", []) if isinstance(data, dict) else []
-        print(f"[MatchupRest] NHL team summary rows={len(rows)} for season={season_id}")
-        if not rows:
+        standings_data = self._get_json("https://api-web.nhle.com/v1/standings/now", pause=0.10)
+        standings = standings_data.get("standings", []) if isinstance(standings_data, dict) else []
+        if not standings:
             return bucket.get("teams", {})
 
         teams: Dict[str, Dict[str, Any]] = {}
-        for row in rows:
-            t_name = row.get("teamFullName") or ""
-            abbr = normalize_nhl_team(t_name)
-            if not abbr:
+        for row in standings:
+            raw_abbr_obj = row.get("teamAbbrev")
+            raw_abbr = (
+                raw_abbr_obj.get("default", "")
+                if isinstance(raw_abbr_obj, dict)
+                else str(raw_abbr_obj or "")
+            ).strip().upper()
+            gp = int(_parse_float(row.get("gamesPlayed")))
+            ga = _parse_float(row.get("goalAgainst"))
+            if not raw_abbr or gp <= 0:
                 continue
-            sf = _parse_float(row.get("shotsForPerGame"))
-            sa = _parse_float(row.get("shotsAgainstPerGame"))
-            ga = _parse_float(row.get("goalsAgainstPerGame"))
-            if sf > 0 and sa > 0:
-                teams[abbr] = {
-                    "sf_pg": round(sf, 1),
-                    "sa_pg": round(sa, 1),
-                    "ga_pg": round(ga, 2),
+
+            club = self._get_json(f"https://api-web.nhle.com/v1/club-stats/{raw_abbr}/now", pause=0.08)
+            if not isinstance(club, dict):
+                continue
+
+            total_sf = sum(_parse_float(sk.get("shots")) for sk in (club.get("skaters") or []))
+            total_sa = sum(_parse_float(gl.get("shotsAgainst")) for gl in (club.get("goalies") or []))
+            if total_sf > 0 and total_sa > 0:
+                canon = normalize_nhl_team(raw_abbr)
+                teams[canon] = {
+                    "sf_pg": round(total_sf / gp, 1),
+                    "sa_pg": round(total_sa / gp, 1),
+                    "ga_pg": round(ga / gp, 2),
                 }
+
+        print(f"[MatchupRest] NHL club-stats loaded: {len(teams)}/{len(standings)} teams")
 
         if len(teams) >= 25:
             sf_order = sorted(teams.keys(), key=lambda t: teams[t]["sf_pg"], reverse=True)
@@ -835,7 +622,6 @@ class MatchupRestEngine:
             self.cache["nhl_team_stats"] = {
                 "ts": now,
                 "schema_v": STATS_SCHEMA_VERSION,
-                "season_id": season_id,
                 "teams": teams,
             }
             self._dirty = True
