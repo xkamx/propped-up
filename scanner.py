@@ -30,42 +30,51 @@ ACTIVE_BANKROLL = float(os.environ.get("ACTIVE_BANKROLL") or "14.58")
 FORCE_RUN = os.environ.get("FORCE_RUN", "false").strip().lower() == "true"
 TEST_PING = os.environ.get("TEST_PING", "false").strip().lower() == "true"
 
+ET_TZ = ZoneInfo("America/New_York")
+
 # Compounding guardrails
 TARGET_BOOKS = ("fanduel", "draftkings")
+# Calibrated V2.6 sharp anchor set (drops ProphetX; keeps active prop sharps + liquid exchanges)
 SHARP_BOOKS = {
     "pinnacle",
     "novig",
-    "prophetx",
     "circa",
-    "betonlineag",
     "lowvig",
+    "betonlineag",
     "bookmaker",
+    "polymarket",
+    "polymarket_us",
+    "kalshi",
 }
-MIN_ODDS = -120                  # Hard Compounding vig cap
-MAX_ODDS = 140                   # Target odds ceiling
-MIN_CONSENSUS_BOOKS = 4          # Minimum other two-way books required for fair odds
-MIN_EV_DEFAULT = 3.0             # Minimum +EV% for FanDuel (all sports), DK Unders, & DK NFL/NHL
-MIN_EV_DK_NBA = 2.0              # Lower DK NBA Over threshold for free 1st-half Early Exit
-MIN_NBA_FTA_PER_GAME = 2.0       # FTr guardrail: block NBA Points Overs below 2.0 FTA/g
-LOW_FTR_OVERRIDE_EV = 7.0        # Only pass <2.0 FTA/g Points Over if massively mispriced
-MAX_HOURS_AHEAD = 36             # Ignore games starting more than 36 hours out
-ACTIVE_START_HOUR_ET = 10        # 10:00 AM ET
-ACTIVE_END_HOUR_ET = 23          # 11:00 PM ET (stops before 11:00 PM)
-DEDUPE_HOURS = 12                # Suppress repeat alerts for 12h unless EV jumps +1.5% or tier upgrades
-MAX_ALERTS_PER_RUN = 5           # Prevent phone spam on big news drops
-NBA_STATS_TTL_HOURS = 12         # Refresh ESPN NBA FTA/FTr cache every 12 hours
-NHL_ROSTER_TTL_HOURS = 24        # Cache NHL team rosters for player->team matching
-MIN_V2_SCORE_NOTIFY = 45         # Suppress heavily penalized structural traps silently
-WATCHDOG_STEAM_PROB_DIFF = 0.045 # Alert if locked ticket sharp fair shifts >= 4.5% (~18-22 cents)
+MIN_EXCHANGE_LIQUIDITY_USD = 50.0   # Ignore thin <$50 exchange top-of-book quotes when reported
+MIN_ODDS = -120                     # Hard Compounding vig cap
+MAX_ODDS = 140                      # Target odds ceiling
+MIN_CONSENSUS_BOOKS = 4             # Minimum other two-way books required for fair odds
+MIN_EV_DEFAULT = 3.0                # Minimum +EV% for FanDuel, DK Unders, & DK NFL/NHL
+MIN_EV_DK_NBA = 2.0                 # Lower DK NBA Over threshold for free 1st-half Early Exit
+MIN_NBA_FTA_PER_GAME = 2.0          # FTr guardrail: block NBA Points Overs below 2.0 FTA/g
+LOW_FTR_OVERRIDE_EV = 7.0           # Only pass <2.0 FTA/g Points Over if massively mispriced
+MAX_HOURS_AHEAD = 36                # Ignore games starting more than 36 hours out
+ACTIVE_START_HOUR_ET = 10           # 10:00 AM ET
+ACTIVE_END_HOUR_ET = 23             # 11:00 PM ET (stops before 11:00 PM)
+DEDUPE_HOURS = 12                   # Suppress repeat alerts for 12h unless EV jumps +1.5% or tier upgrades
+MAX_ALERTS_PER_RUN = 5              # Prevent phone spam on big news drops
+NBA_STATS_TTL_HOURS = 12            # Refresh ESPN NBA FTA/FTr + star-fallback cache every 12 hours
+NBA_STATS_SCHEMA_V = 2
+NHL_ROSTER_TTL_HOURS = 24           # Cache NHL team rosters for player->team matching
+MIN_V2_SCORE_NOTIFY = 45            # Suppress heavily penalized structural traps silently
+WATCHDOG_STEAM_PROB_DIFF = 0.045    # Alert if locked ticket sharp fair shifts >= 4.5% (~18-22 cents)
+CLV_CAPTURE_WINDOW_MIN = 25         # Capture/refresh closing fair line inside 25m of tip-off
 
 STATE_DIR = Path(os.environ.get("SCANNER_CACHE_DIR", "state"))
 STATE_FILE = STATE_DIR / "sent_alerts.json"
 WATCHDOG_STATE_FILE = STATE_DIR / "watchdog_state.json"
+CLV_LOG_FILE = STATE_DIR / "clv_log.json"
 NBA_STATS_CACHE = STATE_DIR / "nba_stats_cache.json"
 NHL_ROSTER_CACHE = STATE_DIR / "nhl_rosters_cache.json"
 
 BASE_URL = "https://api.prop-line.com/v1"
-ESPN_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; CompoundingScannerV25/2.5)"}
+ESPN_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; CompoundingScannerV26/2.6)"}
 
 ESPN_INJURY_URLS = {
     "basketball_nba": "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries",
@@ -91,7 +100,7 @@ SPORTS_CONFIG = {
             "player_rebounds_assists",
             "player_threes",
         ],
-        "max_spread": 10.0,  # Direction-aware: blocks Overs on 10+ spreads, boosts Unders
+        "max_spread": 10.0,
     },
     "football_nfl": {
         "label": "NFL",
@@ -157,7 +166,6 @@ TIER_RANK = {"ORANGE": 1, "YELLOW": 2, "GREEN": 3}
 # NAME & TEAM NORMALIZATION
 # ==============================================================================
 def normalize_name(name: str) -> str:
-    """Unified hyphen-safe normalization identical across scanner.py and all V2.5 modules."""
     if not name:
         return ""
     s = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii")
@@ -171,7 +179,6 @@ def normalize_name(name: str) -> str:
 
 
 def canonical_team(team_raw: str, v2_sport: str) -> str:
-    """Convert any full team name or abbreviation to canonical 3-letter code."""
     s = (v2_sport or "").lower().strip()
     if s == "nba":
         return normalize_nba_team(team_raw)
@@ -259,8 +266,6 @@ def weighted_median(pairs: list[tuple[float, float]]) -> float:
 
 
 def suggested_flat_stake(bankroll: float) -> float:
-    # Stage 1 Sprint (<$150): ~25% flat bullet (3 bullets = 75% max exposure)
-    # Stage 2 Slow Burn ($150+): 2.5% Quarter/Half-Kelly unit
     pct = 0.25 if bankroll < 150.0 else 0.025
     return round(bankroll * pct, 2)
 
@@ -274,13 +279,8 @@ def classify_injury_severity(status: str, fantasy_status: str, comment: str) -> 
     cm = (comment or "").lower()
 
     out_phrases = (
-        "ruled out",
-        "will not play",
-        "won't play",
-        "will sit",
-        "out for",
-        "sidelined for",
-        "season-ending",
+        "ruled out", "will not play", "won't play", "will sit",
+        "out for", "sidelined for", "season-ending",
     )
     if (
         any(k in st for k in ("out", "doubtful", "injured reserve", "suspension", "suspended"))
@@ -375,7 +375,7 @@ def format_compact_outs(away_team: str, home_team: str, by_team: dict) -> str:
 
 
 # ==============================================================================
-# ESPN NBA PLAYER STATS CACHE (FTA/G & FTr FILTER)
+# ESPN NBA PLAYER STATS CACHE (FTA/G, FTr, & STAR PROFILE FALLBACK)
 # ==============================================================================
 def _parse_stat_float(val, take_second_if_dash: bool = False) -> float | None:
     if val is None:
@@ -403,7 +403,11 @@ def load_nba_ftr_stats() -> tuple[bool, dict]:
         try:
             cached = json.loads(NBA_STATS_CACHE.read_text(encoding="utf-8"))
             age_sec = time.time() - cached.get("ts", 0)
-            if age_sec < NBA_STATS_TTL_HOURS * 3600 and len(cached.get("players", {})) >= 150:
+            if (
+                cached.get("schema_v") == NBA_STATS_SCHEMA_V
+                and age_sec < NBA_STATS_TTL_HOURS * 3600
+                and len(cached.get("players", {})) >= 150
+            ):
                 print(f"[NBA Stats] Loaded {len(cached['players'])} players from cache.")
                 return True, cached["players"]
         except Exception:
@@ -416,13 +420,9 @@ def load_nba_ftr_stats() -> tuple[bool, dict]:
                 ESPN_NBA_STATS_URL,
                 headers=ESPN_HEADERS,
                 params={
-                    "region": "us",
-                    "lang": "en",
-                    "contentorigin": "espn",
-                    "isqualified": "false",
-                    "page": page,
-                    "limit": 100,
-                    "sort": "offensive.avgPoints:desc",
+                    "region": "us", "lang": "en", "contentorigin": "espn",
+                    "isqualified": "false", "seasontype": "2",
+                    "page": page, "limit": 100, "sort": "offensive.avgPoints:desc",
                 },
                 timeout=20,
             )
@@ -449,7 +449,18 @@ def load_nba_ftr_stats() -> tuple[bool, dict]:
             if not full_name:
                 continue
 
-            fta = fga = None
+            raw_team = ath.get("teamShortName") or ""
+            if not raw_team and isinstance(ath.get("teams"), list) and ath["teams"]:
+                last_t = ath["teams"][-1]
+                raw_team = last_t.get("abbreviation") or last_t.get("shortDisplayName") or ""
+            team_abbr = normalize_nba_team(raw_team)
+            pos = (
+                str(ath["position"].get("abbreviation", "")).upper()
+                if isinstance(ath.get("position"), dict)
+                else ""
+            )
+
+            fta = fga = pts = reb = ast = mpg = gp = None
             for c_entry in entry.get("categories", []):
                 cname = (c_entry.get("name") or "").lower()
                 vals = c_entry.get("values") or c_entry.get("totals") or []
@@ -467,11 +478,28 @@ def load_nba_ftr_stats() -> tuple[bool, dict]:
                         fga = _parse_stat_float(val)
                     elif fga is None and ("fieldgoals" in n_key and "attempted" in n_key or l_key == "FG"):
                         fga = _parse_stat_float(val, take_second_if_dash=True)
+                    elif n_key == "avgpoints" or l_key == "PTS":
+                        pts = _parse_stat_float(val)
+                    elif n_key == "avgrebounds" or l_key == "REB":
+                        reb = _parse_stat_float(val)
+                    elif n_key == "avgassists" or l_key == "AST":
+                        ast = _parse_stat_float(val)
+                    elif n_key == "avgminutes" or l_key == "MIN":
+                        mpg = _parse_stat_float(val)
+                    elif n_key == "gamesplayed" or l_key == "GP":
+                        gp = _parse_stat_float(val)
 
             if fta is not None:
                 ftr = round(fta / fga, 2) if (fga and fga > 0) else None
                 players[normalize_name(full_name)] = {
                     "name": full_name,
+                    "team": team_abbr,
+                    "pos": pos,
+                    "gp": int(gp or 0),
+                    "mpg": round(mpg or 0.0, 1),
+                    "pts": round(pts or 0.0, 1),
+                    "reb": round(reb or 0.0, 1),
+                    "ast": round(ast or 0.0, 1),
                     "fta": round(fta, 1),
                     "ftr": ftr,
                 }
@@ -483,17 +511,17 @@ def load_nba_ftr_stats() -> tuple[bool, dict]:
     if players:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         NBA_STATS_CACHE.write_text(
-            json.dumps({"ts": time.time(), "players": players}),
+            json.dumps({"ts": time.time(), "schema_v": NBA_STATS_SCHEMA_V, "players": players}),
             encoding="utf-8",
         )
-        print(f"[NBA Stats] Cached FTA/FTr data for {len(players)} players.")
+        print(f"[NBA Stats] Cached FTA/FTr + star profile data for {len(players)} players.")
         return True, players
 
     return False, {}
 
 
 # ==============================================================================
-# V2.5 HELPER: PLAYER -> (TEAM, OPPONENT, IS_HOME) RESOLVER (NBA, NFL, NHL)
+# PLAYER -> (TEAM, OPPONENT, IS_HOME) RESOLVER (NBA, NFL, NHL)
 # ==============================================================================
 class PlayerTeamResolver:
     """Resolves which side of away@home a candidate player plays for across NBA, NFL, and NHL."""
@@ -580,7 +608,6 @@ class PlayerTeamResolver:
         home_team: str,
         inj_by_player: dict,
     ) -> tuple[str, str, bool | None]:
-        """Return (player_team, opponent_team, is_home)."""
         p_norm = normalize_name(player_name)
 
         if v2_sport == "nba":
@@ -634,7 +661,7 @@ class PlayerTeamResolver:
 
 
 # ==============================================================================
-# ACTIVE-TICKET WATCHDOG (Zero Extra API Calls)
+# ACTIVE-TICKET WATCHDOG & AUTOMATED PRE-TIP CLV LOGGER
 # ==============================================================================
 def load_watchdog_state() -> dict:
     if not WATCHDOG_STATE_FILE.exists():
@@ -650,6 +677,20 @@ def load_watchdog_state() -> dict:
 def save_watchdog_state(wd_state: dict) -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     WATCHDOG_STATE_FILE.write_text(json.dumps(wd_state, indent=2), encoding="utf-8")
+
+
+def load_clv_log() -> dict:
+    if not CLV_LOG_FILE.exists():
+        return {}
+    try:
+        return json.loads(CLV_LOG_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_clv_log(clv_log: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    CLV_LOG_FILE.write_text(json.dumps(clv_log, indent=2), encoding="utf-8")
 
 
 def _infer_market_from_note(note: str) -> str | None:
@@ -669,21 +710,24 @@ def check_watchdog_for_event(
     home_abbr: str,
     game_date: str,
     tip_short: str,
+    commence_dt: datetime,
+    now_utc: datetime,
     grouped: dict,
     inj_ok: bool,
     inj_by_player: dict,
     card_entries: list[dict],
     wd_state: dict,
-) -> None:
-    """Monitor locked active_card.json games for breaking injury shifts or sharp steam."""
+    clv_log: dict,
+) -> bool:
+    """Monitor locked active_card.json games for injury shifts, sharp steam, & pre-tip CLV."""
     event_teams = {t for t in (away_abbr, home_abbr) if t}
     if not event_teams or not card_entries:
-        return
+        return False
 
     matchup_tag = f"{away_abbr}@{home_abbr}"
     now_ts = time.time()
+    clv_updated = False
 
-    # Build current injury snapshot for the two teams in this locked game
     curr_inj: dict[str, str] = {}
     if inj_ok:
         for info in inj_by_player.values():
@@ -695,17 +739,15 @@ def check_watchdog_for_event(
                 label = f"{t_code} {short_player_name(info['name'])}"
                 curr_inj[label] = sev
 
+    minutes_to_tip = (commence_dt - now_utc).total_seconds() / 60.0
+
     for entry in card_entries:
         if str(entry.get("sport", "")).lower().strip() != v2_sport:
             continue
         if str(entry.get("date", ""))[:10] != game_date:
             continue
 
-        e_teams = {
-            canonical_team(t, v2_sport)
-            for t in entry.get("teams", [])
-            if t
-        }
+        e_teams = {canonical_team(t, v2_sport) for t in entry.get("teams", []) if t}
         if not e_teams and entry.get("matchup"):
             e_teams = {
                 canonical_team(t, v2_sport)
@@ -719,14 +761,12 @@ def check_watchdog_for_event(
         note = (entry.get("note") or "").strip()
         entry_id = f"{game_date}|{v2_sport}|{matchup_tag}|{p_norm}"
 
-        # Check locked player's own live injury status
         self_sev = "ACTIVE"
         if inj_ok and p_norm and p_norm in inj_by_player:
             sev = inj_by_player[p_norm].get("severity", "ACTIVE")
             if sev in ("OUT", "QUESTIONABLE"):
                 self_sev = sev
 
-        # Compute current sharp consensus lines for the locked player (if present)
         target_mkey = _infer_market_from_note(note)
         curr_lines: dict[str, float] = {}
         if p_norm:
@@ -747,9 +787,23 @@ def check_watchdog_for_event(
                 if len(pairs) >= 3:
                     curr_lines[f"{mkey}|{point:g}"] = round(weighted_median(pairs), 4)
 
+        # Automated Pre-Tip CLV Snapshot (continuously refreshes inside final 25m for sharpest close)
+        if 0.0 < minutes_to_tip <= CLV_CAPTURE_WINDOW_MIN and curr_lines:
+            clv_log[entry_id] = {
+                "captured_at_et": datetime.now(ET_TZ).strftime("%Y-%m-%d %H:%M:%S ET"),
+                "minutes_to_tip": round(minutes_to_tip, 1),
+                "matchup": matchup_tag,
+                "player": player,
+                "note": note,
+                "closing_fair_over_prob": curr_lines,
+                "closing_fair_over_am": {k: fmt_am(prob_to_american(v)) for k, v in curr_lines.items()},
+                "closing_fair_under_am": {k: fmt_am(prob_to_american(1.0 - v)) for k, v in curr_lines.items()},
+            }
+            clv_updated = True
+            print(f"[CLV] Logged close ({minutes_to_tip:.1f}m pre-tip) for {player} ({matchup_tag}).")
+
         prev = wd_state.get(entry_id)
 
-        # First-time baseline capture (silent unless locked player themselves is OUT/Q)
         if prev is None:
             wd_state[entry_id] = {
                 "ts": now_ts,
@@ -772,7 +826,6 @@ def check_watchdog_for_event(
 
         alerts: list[str] = []
 
-        # 1. Locked player status change
         prev_self = prev.get("self_status", "ACTIVE")
         if inj_ok and self_sev != prev_self:
             if self_sev in ("OUT", "QUESTIONABLE"):
@@ -781,13 +834,11 @@ def check_watchdog_for_event(
                 alerts.append(f"✅ YOUR PLAYER {player} CLEARED (was {prev_self})")
             prev["self_status"] = self_sev
 
-        # 2. Game-level injury status changes (only when ESPN fetch succeeded)
         if inj_ok:
             prev_inj = prev.get("inj", {})
             new_out = [p for p, s in curr_inj.items() if s == "OUT" and prev_inj.get(p) != "OUT"]
             new_q = [p for p, s in curr_inj.items() if s == "QUESTIONABLE" and p not in prev_inj]
             cleared = [p for p in prev_inj if p not in curr_inj]
-
             if new_out:
                 alerts.append(f"NEW OUT: {', '.join(new_out[:4])}")
             if new_q:
@@ -796,7 +847,6 @@ def check_watchdog_for_event(
                 alerts.append(f"CLEARED: {', '.join(cleared[:4])}")
             prev["inj"] = curr_inj
 
-        # 3. Sharp consensus line steam on locked player's prop
         prev_lines = prev.setdefault("lines", {})
         steam_thresh = WATCHDOG_STEAM_PROB_DIFF if target_mkey else 0.055
         for lk, curr_p in curr_lines.items():
@@ -826,9 +876,11 @@ def check_watchdog_for_event(
             )
             print(f"[Watchdog] Alert fired for {matchup_tag}: {' | '.join(alerts)}")
 
+    return clv_updated
+
 
 # ==============================================================================
-# V2.5 COMPOSITE SCORING & TIER ENGINE
+# V2.6 COMPOSITE SCORING & TIER ENGINE
 # ==============================================================================
 def compute_v2_verdict(
     item: dict,
@@ -836,10 +888,6 @@ def compute_v2_verdict(
     resolver: PlayerTeamResolver,
     inj_by_player: dict,
 ) -> dict | None:
-    """
-    Runs Stage 2 structural verification across all 5 V2.5 modules.
-    Returns enriched alert dict, or None if suppressed by a HARD_VETO / low score.
-    """
     v2_sport = item["v2_sport"]
     player = item["player"]
     mkey = item["mkey"]
@@ -853,9 +901,10 @@ def compute_v2_verdict(
     game_date = item["game_date"]
     commence_raw = item["commence_raw"]
     spread_val = item.get("spread_val")
-    blowout_under = bool(item.get("blowout_under", False))
+    fav_abbr = item.get("fav_abbr", "")
+    is_blowout_spread = bool(item.get("is_blowout_spread", False))
 
-    # --- MODULE 5: CORRELATION LOCK & DAILY BULLET CAP (Uses canonical 3-letter codes) ---
+    # --- MODULE 5: CORRELATION LOCK & DAILY BULLET CAP ---
     corr_res = engines["correlation"].evaluate_correlation(
         sport=v2_sport,
         team=away_abbr,
@@ -867,10 +916,9 @@ def compute_v2_verdict(
         print(f"V2 SUPPRESSED [{corr_res['summary']}]: {player} {item['side_short']}{point:g} {item['market']}")
         return None
 
-    # Resolve player's exact team / opponent / home-road flag (NBA, NFL, NHL)
     p_team, p_opp, is_home = resolver.resolve(v2_sport, player, away_team, home_team, inj_by_player)
 
-    # --- MODULE 1: L10/L5 GAME-LOG FLOOR, VOLATILITY & MINUTES-SHIFT (NBA, NHL, NFL) ---
+    # --- MODULE 1: L10/L5 GAME-LOG FLOOR, VOLATILITY & MINUTES-SHIFT ---
     try:
         floor_res = engines["gamelogs"].evaluate_floor(
             sport=v2_sport,
@@ -880,12 +928,13 @@ def compute_v2_verdict(
             line=point,
             ev_pct=ev_pct,
             is_home=is_home,
+            sharp_count=item["sharp_count"],
         )
     except Exception as exc:
         print(f"[V2 gamelogs] Error for {player}: {exc}")
         floor_res = {"available": False, "score_delta": 0, "gate": "PASS", "reasons": [], "summary": ""}
 
-    # --- MODULE 2: USAGE-VACUUM & STAR Q-WATCH (NBA & NFL) ---
+    # --- MODULE 2: USAGE-VACUUM, FRESHNESS, RETURNS, & STAR Q-WATCH ---
     if v2_sport in ("nba", "nfl") and p_team and p_opp:
         try:
             vac_res = engines["vacuum"].evaluate_vacuum(
@@ -899,9 +948,9 @@ def compute_v2_verdict(
             )
         except Exception as exc:
             print(f"[V2 injury_vacuum] Error for {player}: {exc}")
-            vac_res = {"available": False, "score_delta": 0, "gate": "PASS", "flags": [], "summary": ""}
+            vac_res = {"available": False, "score_delta": 0, "gate": "PASS", "flags": [], "has_fresh_pts_vacuum": False, "summary": ""}
     else:
-        vac_res = {"available": False, "score_delta": 0, "gate": "PASS", "flags": [], "summary": ""}
+        vac_res = {"available": False, "score_delta": 0, "gate": "PASS", "flags": [], "has_fresh_pts_vacuum": False, "summary": ""}
 
     # --- MODULE 3: STAT-SPECIFIC MATCHUP, REST/ALTITUDE & NHL GOALIE GATE ---
     if v2_sport in ("nba", "nhl") and p_team and p_opp:
@@ -952,7 +1001,30 @@ def compute_v2_verdict(
             print(f"V2 HARD_VETO [{mod_name}]: {player} {item['side_short']}{point:g} {item['market']} -> {res.get('summary')}")
             return None
 
-    # --- COMPUTE COMPOSITE 0-100 V2.5 SCORE ---
+    # --- V2.6 CROSS-MODULE RULES ---
+    extra_delta = 0
+    extra_downgrade = False
+    extra_warnings: list[str] = []
+
+    # 1. Favorite-Only Blowout Under Logic (blocks free +6 boost for low-minute underdog role players)
+    player_mpg = float(floor_res.get("l10_mpg") or vac_res.get("target_mpg") or 0.0)
+    is_fav_player = bool(fav_abbr and p_team and p_team == fav_abbr)
+    blowout_under_valid = is_blowout_spread and side == "under" and (is_fav_player or player_mpg >= 30.0)
+    if blowout_under_valid:
+        extra_delta += 6
+
+    # 2. 3PM Under Variance Guardrail (needs L10 >= 70% with ZERO fresh scoring vacuum, OR 5.0%+ EV)
+    if v2_sport == "nba" and mkey == "player_threes" and side == "under":
+        l10_pct = int(floor_res.get("l10_hit_pct", 0)) if floor_res.get("available") else 0
+        has_pts_vac = bool(vac_res.get("has_fresh_pts_vacuum", False))
+        clean_high_floor = (l10_pct >= 70) and (not has_pts_vac)
+        if not (clean_high_floor or ev_pct >= 5.0):
+            extra_delta -= 10
+            extra_downgrade = True
+            vac_note = " + teammate scoring vacuum" if has_pts_vac else ""
+            extra_warnings.append(f"3PM Under variance (L10 {l10_pct}%{vac_note} · needs 5.0%+ EV)")
+
+    # --- COMPUTE COMPOSITE 0-100 V2.6 SCORE ---
     if ev_pct >= 10.0:
         base_score = 82
     elif ev_pct >= 7.0:
@@ -972,12 +1044,10 @@ def compute_v2_verdict(
     if item["early_exit"]:
         market_bonus += 2
 
-    blowout_delta = 6 if blowout_under else 0
-
     raw_score = (
         base_score
         + market_bonus
-        + blowout_delta
+        + extra_delta
         + int(floor_res.get("score_delta", 0))
         + int(vac_res.get("score_delta", 0))
         + int(matchup_res.get("score_delta", 0))
@@ -985,7 +1055,7 @@ def compute_v2_verdict(
     )
     v2_score = max(0, min(100, raw_score))
 
-    downgraded = any(
+    downgraded = extra_downgrade or any(
         r.get("gate") == "DOWNGRADE_YELLOW"
         for r in (floor_res, vac_res, matchup_res, wx_res)
     )
@@ -1014,7 +1084,7 @@ def compute_v2_verdict(
         bubble = "🟠"
         priority = 3
 
-    veto_warnings: list[str] = []
+    veto_warnings: list[str] = list(extra_warnings)
     if floor_res.get("gate") == "DOWNGRADE_YELLOW":
         veto_warnings.extend(floor_res.get("reasons", []))
     if vac_res.get("gate") == "DOWNGRADE_YELLOW":
@@ -1025,8 +1095,9 @@ def compute_v2_verdict(
         veto_warnings.extend(wx_res.get("flags", []))
 
     context_bits: list[str] = []
-    if blowout_under and spread_val is not None:
-        context_bits.append(f"Blowout Script ({spread_val:g} spread · Under boost)")
+    if blowout_under_valid and spread_val is not None:
+        role_lbl = f"{fav_abbr} fav" if is_fav_player else "30m+ starter"
+        context_bits.append(f"Blowout Script (-{spread_val:g} {role_lbl} · Under boost)")
     if vac_res.get("available") and vac_res.get("summary") and vac_res.get("gate") != "DOWNGRADE_YELLOW":
         context_bits.append(vac_res["summary"])
     if matchup_res.get("available") and matchup_res.get("summary") and matchup_res.get("gate") != "DOWNGRADE_YELLOW":
@@ -1054,7 +1125,7 @@ def compute_v2_verdict(
 
 
 # ==============================================================================
-# STATE & NOTIFICATIONS (UTF-8 JSON API FOR NATIVE EMOJI BUBBLES)
+# STATE & NOTIFICATIONS
 # ==============================================================================
 def load_state() -> dict:
     if not STATE_FILE.exists():
@@ -1110,21 +1181,34 @@ def fetch_sport_odds(sport_key: str, markets: list[str]) -> list[dict]:
     return data.get("data") or data.get("events") or []
 
 
-def get_consensus_spread(bookmakers: list[dict]) -> float | None:
-    spreads = []
+def get_consensus_spread(bookmakers: list[dict], v2_sport: str) -> tuple[float | None, str]:
+    """Return (median_abs_spread, favorite_team_abbr)."""
+    spreads: list[float] = []
+    fav_votes: dict[str, int] = {}
+
     for bm in bookmakers:
         for mkt in bm.get("markets", []):
             if mkt.get("key") != "spreads":
                 continue
+            found_book_spread = False
             for out in mkt.get("outcomes", []):
                 pt = out.get("point")
-                if pt is not None:
-                    spreads.append(abs(float(pt)))
-                    break
+                if pt is None:
+                    continue
+                pt_f = float(pt)
+                if not found_book_spread:
+                    spreads.append(abs(pt_f))
+                    found_book_spread = True
+                if pt_f < 0:
+                    fav_code = canonical_team(out.get("name", ""), v2_sport)
+                    if fav_code:
+                        fav_votes[fav_code] = fav_votes.get(fav_code, 0) + 1
+
     if not spreads:
-        return None
+        return None, ""
     spreads.sort()
-    return spreads[len(spreads) // 2]
+    fav_abbr = max(fav_votes, key=fav_votes.get) if fav_votes else ""
+    return spreads[len(spreads) // 2], fav_abbr
 
 
 def scan_sport(
@@ -1135,10 +1219,11 @@ def scan_sport(
     engines: dict,
     resolver: PlayerTeamResolver,
     wd_state: dict,
-) -> list[dict]:
+    clv_log: dict,
+) -> tuple[list[dict], bool]:
     events = fetch_sport_odds(sport_key, cfg["markets"])
     if not events:
-        return []
+        return [], False
 
     v2_sport = cfg["v2_sport"]
     inj_ok, inj_by_player, inj_by_team = fetch_espn_injuries(sport_key)
@@ -1146,6 +1231,7 @@ def scan_sport(
     now_utc = datetime.now(timezone.utc)
     max_utc = now_utc + timedelta(hours=MAX_HOURS_AHEAD)
     stage1_candidates = []
+    clv_dirty = False
 
     for event in events:
         if event.get("live") is True:
@@ -1162,7 +1248,7 @@ def scan_sport(
         if not bookmakers:
             continue
 
-        spread_val = get_consensus_spread(bookmakers)
+        spread_val, fav_abbr = get_consensus_spread(bookmakers, v2_sport)
         is_blowout_spread = (
             cfg["max_spread"] is not None
             and spread_val is not None
@@ -1182,6 +1268,14 @@ def scan_sport(
                     side = (out.get("name") or "").strip().lower()
                     if side not in ("over", "under"):
                         continue
+                    # Drop thin exchange top-of-book quotes (<$50) when liquidity metadata is present
+                    liq = out.get("liquidity")
+                    if liq is not None:
+                        try:
+                            if float(liq) < MIN_EXCHANGE_LIQUIDITY_USD:
+                                continue
+                        except (ValueError, TypeError):
+                            pass
                     player = (out.get("description") or out.get("player") or "").strip()
                     point = out.get("point")
                     price = to_american(out.get("price"))
@@ -1195,7 +1289,7 @@ def scan_sport(
         home_team = event.get("home_team", "")
         away_abbr = canonical_team(away_team, v2_sport)
         home_abbr = canonical_team(home_team, v2_sport)
-        et_dt = commence_dt.astimezone(ZoneInfo("America/New_York"))
+        et_dt = commence_dt.astimezone(ET_TZ)
         game_date = et_dt.date().isoformat()
         tip_short = (
             et_dt.strftime("%I:%M%p").lstrip("0").lower().replace("pm", "p").replace("am", "a")
@@ -1203,21 +1297,25 @@ def scan_sport(
         )
         compact_outs = format_compact_outs(away_team, home_team, inj_by_team) if inj_ok else ""
 
-        # --- ACTIVE-TICKET WATCHDOG CHECK (Zero Extra API Calls) ---
+        # --- ACTIVE-TICKET WATCHDOG & PRE-TIP CLV LOGGER ---
         try:
-            check_watchdog_for_event(
+            updated = check_watchdog_for_event(
                 v2_sport=v2_sport,
                 sport_label=cfg["label"],
                 away_abbr=away_abbr,
                 home_abbr=home_abbr,
                 game_date=game_date,
                 tip_short=tip_short,
+                commence_dt=commence_dt,
+                now_utc=now_utc,
                 grouped=grouped,
                 inj_ok=inj_ok,
                 inj_by_player=inj_by_player,
                 card_entries=card_entries,
                 wd_state=wd_state,
+                clv_log=clv_log,
             )
+            clv_dirty = clv_dirty or updated
         except Exception as exc:
             print(f"[Watchdog] Error on {away_abbr}@{home_abbr}: {exc}")
 
@@ -1255,7 +1353,6 @@ def scan_sport(
                 fair_probs = {"over": fair_over, "under": 1.0 - fair_over}
 
                 for side in ("over", "under"):
-                    # Direction-aware blowout filter: block Overs on 10+ pt spreads, keep Unders
                     if is_blowout_spread and side == "over":
                         continue
 
@@ -1340,7 +1437,8 @@ def scan_sport(
                             "away_abbr": away_abbr,
                             "home_abbr": home_abbr,
                             "spread_val": spread_val,
-                            "blowout_under": is_blowout_spread and side == "under",
+                            "fav_abbr": fav_abbr,
+                            "is_blowout_spread": is_blowout_spread,
                             "game_date": game_date,
                             "commence_raw": commence_raw,
                             "tip_short": tip_short,
@@ -1360,14 +1458,13 @@ def scan_sport(
                         }
                     )
 
-    # --- STAGE 2: LAZY V2.5 STRUCTURAL VERIFICATION ON STAGE 1 SURVIVORS ---
     verified_alerts = []
     for cand in stage1_candidates:
         enriched = compute_v2_verdict(cand, engines, resolver, inj_by_player)
         if enriched is not None:
             verified_alerts.append(enriched)
 
-    return verified_alerts
+    return verified_alerts, clv_dirty
 
 
 def format_v2_notification(item: dict, stake: float) -> tuple[str, str]:
@@ -1406,13 +1503,14 @@ def main() -> None:
     }
     resolver = PlayerTeamResolver(engines["vacuum"])
     wd_state = load_watchdog_state()
+    clv_log = load_clv_log()
 
     try:
         if TEST_PING:
             nba_inj_ok, nba_inj, _ = fetch_espn_injuries("basketball_nba")
             nfl_inj_ok, nfl_inj, _ = fetch_espn_injuries("football_nfl")
             stats_ok, nba_stats = load_nba_ftr_stats()
-            today_et = datetime.now(ZoneInfo("America/New_York")).date()
+            today_et = datetime.now(ET_TZ).date()
             today_iso = today_et.isoformat()
             card_entries = [
                 e for e in engines["correlation"].card.get("entries", [])
@@ -1421,29 +1519,31 @@ def main() -> None:
             max_b = int(engines["correlation"].card.get("max_bullets_per_day", 3))
             nba_profiles = engines["vacuum"]._ensure_team_profiles()
             nfl_profiles = engines["vacuum"]._ensure_nfl_team_profiles()
+            engines["vacuum"].fetch_live_injuries(force=True)
             nba_ranks = engines["matchup"]._ensure_nba_team_ranks()
             nhl_stats = engines["matchup"]._ensure_nhl_team_stats(today_et)
             stat_def_ready = sum(1 for t in nba_ranks.values() if t.get("opp_reb_rank"))
+            hist_cnt = len(engines["vacuum"].injury_history.get("active_out", {}))
 
             send_ntfy(
-                title="🟢 Scanner V2.5 Test OK",
+                title="🟢 Scanner V2.6 Test OK",
                 body=(
                     f"Roll ${ACTIVE_BANKROLL:.2f} · Stake ${stake:.2f} · Alerts {ALERTS_ENABLED}\n"
-                    f"Card ({today_iso}): {len(card_entries)}/{max_b} locked · Watchdog ON · Cache: {STATE_DIR}\n"
-                    f"Inj: NBA {'OK' if nba_inj_ok else 'FAIL'} ({len(nba_inj)}) · NFL {'OK' if nfl_inj_ok else 'FAIL'} ({len(nfl_inj)})\n"
+                    f"Card ({today_iso}): {len(card_entries)}/{max_b} locked · Watchdog+CLV ON · Cache: {STATE_DIR}\n"
+                    f"Inj: NBA {'OK' if nba_inj_ok else 'FAIL'} ({len(nba_inj)}) · NFL {'OK' if nfl_inj_ok else 'FAIL'} ({len(nfl_inj)}) · Hist {hist_cnt}\n"
                     f"Profiles: NBA {len(nba_profiles)}t · NFL {len(nfl_profiles)}t · FTr {len(nba_stats)}\n"
                     f"Matchups: NBA Stat-D {stat_def_ready}/30t · NHL Shot-D {len(nhl_stats)}t"
                 ),
                 priority=3,
             )
-            print("V2.5 test notification sent successfully.")
+            print("V2.6 test notification sent successfully.")
             return
 
         if not ALERTS_ENABLED and not FORCE_RUN:
             print("ALERTS_ENABLED is false. Skipping scan.")
             return
 
-        now_et = datetime.now(ZoneInfo("America/New_York"))
+        now_et = datetime.now(ET_TZ)
         if not FORCE_RUN and not (ACTIVE_START_HOUR_ET <= now_et.hour < ACTIVE_END_HOUR_ET):
             print(f"Quiet hours ({now_et.strftime('%I:%M %p ET')}). Skipping scan.")
             return
@@ -1455,12 +1555,15 @@ def main() -> None:
         state = load_state()
         nba_stats_ok, nba_stats = load_nba_ftr_stats()
         candidates = []
+        clv_dirty = False
 
         for sport_key, cfg in SPORTS_CONFIG.items():
             try:
-                candidates.extend(
-                    scan_sport(sport_key, cfg, nba_stats_ok, nba_stats, engines, resolver, wd_state)
+                sport_cands, sport_clv = scan_sport(
+                    sport_key, cfg, nba_stats_ok, nba_stats, engines, resolver, wd_state, clv_log
                 )
+                candidates.extend(sport_cands)
+                clv_dirty = clv_dirty or sport_clv
             except Exception as exc:
                 print(f"[{sport_key}] Error: {exc}")
 
@@ -1483,7 +1586,7 @@ def main() -> None:
         )
         to_send = fresh[:MAX_ALERTS_PER_RUN]
 
-        print(f"V2.5 verified {len(candidates)} edges | {len(to_send)} new alerts to send.")
+        print(f"V2.6 verified {len(candidates)} edges | {len(to_send)} new alerts to send.")
 
         for item in to_send:
             title, body = format_v2_notification(item, stake)
@@ -1497,6 +1600,8 @@ def main() -> None:
 
         save_state(state)
         save_watchdog_state(wd_state)
+        if clv_dirty:
+            save_clv_log(clv_log)
 
     finally:
         engines["gamelogs"].save_caches()
