@@ -1,9 +1,10 @@
 """
 modules/injury_vacuum.py
-Module 2 of Scanner V2.5: NBA & NFL Usage-Vacuum, Star Q-Watch, & Injury-Impact Engine
+Module 2 of Scanner V2.5: NBA & NFL Usage-Vacuum, Next-Man-Up Playmaker, & Star Q-Watch Engine
 - Unified hyphen-safe name normalization (fixes KAT, SGA, NAW, KCP matching)
-- Separates Probable from Questionable and adds Star Q-Watch downgrades (e.g., Brunson Q)
-- Adds NFL receiving, backfield carry, and starting-QB vacuums via free ESPN endpoints
+- Role-aware Next-Man-Up Playmaker logic (e.g., Steph Curry OUT -> Brandin Podziemski)
+- Separates Probable from Questionable and adds Star Q-Watch downgrades
+- Fixed ESPN NFL byathlete categories (offense:receiving / offense:rushing / offense:passing)
 Zero API keys required. Automatically persists caches inside SCANNER_CACHE_DIR.
 """
 
@@ -234,9 +235,11 @@ class InjuryVacuumEngine:
             time.sleep(REQUEST_PAUSE_SECONDS)
             resp = self.session.get(url, params=params, timeout=15)
             if resp.status_code != 200:
+                print(f"[InjuryVacuum] HTTP {resp.status_code} for {url} params={params}")
                 return None
             return resp.json()
-        except (requests.RequestException, ValueError):
+        except (requests.RequestException, ValueError) as exc:
+            print(f"[InjuryVacuum] Error for {url}: {exc}")
             return None
 
     # ------------------------------------------------------------------
@@ -245,9 +248,9 @@ class InjuryVacuumEngine:
     def _ensure_team_profiles(self) -> Dict[str, List[Dict[str, Any]]]:
         now = time.time()
         cached_teams = self.profiles_cache.get("teams")
-        # Force one-time refresh if cache predates V2.5 hyphen-safe normalization
         if (
             cached_teams
+            and len(cached_teams) >= 25
             and self.profiles_cache.get("norm_v") == 2
             and (now - self.profiles_cache.get("ts", 0) < PROFILES_TTL_SECONDS)
         ):
@@ -340,7 +343,6 @@ class InjuryVacuumEngine:
             self._dirty_profiles = True
             return formatted
 
-        # Re-normalize existing cached entries in memory if ESPN failed transiently
         if cached_teams:
             for plist in cached_teams.values():
                 for p in plist:
@@ -355,6 +357,7 @@ class InjuryVacuumEngine:
         cached_teams = self.nfl_profiles_cache.get("teams")
         if (
             cached_teams
+            and len(cached_teams) >= 25
             and self.nfl_profiles_cache.get("norm_v") == 2
             and (now - self.nfl_profiles_cache.get("ts", 0) < PROFILES_TTL_SECONDS)
         ):
@@ -363,13 +366,14 @@ class InjuryVacuumEngine:
         url = "https://site.web.api.espn.com/apis/common/v3/sports/football/nfl/statistics/byathlete"
         teams: Dict[str, Dict[str, Dict[str, Any]]] = {}
 
+        # ESPN NFL v3 requires prefixed 'offense:*' categories (bare names return HTTP 400)
         queries = [
-            ("receiving", "receiving.receivingYards:desc", 3),
-            ("rushing", "rushing.rushingYards:desc", 2),
-            ("passing", "passing.passingYards:desc", 1),
+            ("offense:receiving", 3),
+            ("offense:rushing", 2),
+            ("offense:passing", 1),
         ]
 
-        for cat_slug, sort_expr, max_pages in queries:
+        for cat_slug, max_pages in queries:
             for page in range(1, max_pages + 1):
                 data = self._get(
                     url,
@@ -382,7 +386,6 @@ class InjuryVacuumEngine:
                         "category": cat_slug,
                         "limit": "100",
                         "page": str(page),
-                        "sort": sort_expr,
                     },
                 )
                 if not data:
@@ -503,7 +506,7 @@ class InjuryVacuumEngine:
                     "name": name,
                     "norm": normalize_name(name),
                     "status": status_str or fantasy_abbr,
-                    "severity": severity,  # HARD_OUT, DOUBTFUL, QUESTIONABLE, PROBABLE
+                    "severity": severity,
                 })
         return by_team
 
@@ -534,7 +537,7 @@ class InjuryVacuumEngine:
         return self._nfl_injuries_mem
 
     # ------------------------------------------------------------------
-    # 4. NBA Team Vacuum + Star Q-Watch Summary
+    # 4. NBA Team Vacuum + Next-Man-Up + Star Q-Watch Summary
     # ------------------------------------------------------------------
     def _team_out_summary(
         self,
@@ -550,7 +553,6 @@ class InjuryVacuumEngine:
         reb_sorted = sorted(rotation, key=lambda x: x["reb"], reverse=True)
 
         top3_ast = {p["norm"] for p in ast_sorted[:3]}
-        top2_ast = {p["norm"] for p in ast_sorted[:2]}
         top1_ast = ast_sorted[0]["norm"] if ast_sorted else ""
         top2_pts = {p["norm"] for p in pts_sorted[:2]}
         top3_reb = {p["norm"] for p in reb_sorted[:3]}
@@ -558,6 +560,7 @@ class InjuryVacuumEngine:
 
         roster_by_norm = {p["norm"]: p for p in roster}
         out_players: List[Dict[str, Any]] = []
+        out_norms: set[str] = set()
         q_stars_pts: List[Dict[str, Any]] = []
         q_stars_ast: List[Dict[str, Any]] = []
         q_stars_reb: List[Dict[str, Any]] = []
@@ -576,6 +579,7 @@ class InjuryVacuumEngine:
             if inj["severity"] in ("HARD_OUT", "DOUBTFUL"):
                 weight = 1.0 if inj["severity"] == "HARD_OUT" else 0.75
                 out_players.append(prof)
+                out_norms.add(inj["norm"])
                 missing_ast += prof["ast"] * weight
                 missing_pts += prof["pts"] * weight
                 missing_reb += prof["reb"] * weight
@@ -594,10 +598,18 @@ class InjuryVacuumEngine:
             elif inj["severity"] == "QUESTIONABLE":
                 if inj["norm"] in top2_pts and prof["pts"] >= 20.0:
                     q_stars_pts.append(prof)
-                if inj["norm"] in top2_ast and prof["ast"] >= 5.5:
+                if inj["norm"] in top3_ast and prof["ast"] >= 5.5:
                     q_stars_ast.append(prof)
                 if top1_reb_player and inj["norm"] == top1_reb_player["norm"] and prof["reb"] >= 8.5:
                     q_stars_reb.append(prof)
+
+        # Identify top 2 remaining active playmaking guards (Next-Man-Up beneficiaries)
+        active_guards = [
+            p for p in rotation
+            if p["norm"] not in out_norms and p.get("pos", "").upper() in ("PG", "SG", "G")
+        ]
+        active_guards.sort(key=lambda x: (x["ast"], x["mpg"]), reverse=True)
+        next_playmakers = {p["norm"] for p in active_guards[:2]}
 
         return {
             "team": team_abbr,
@@ -614,6 +626,7 @@ class InjuryVacuumEngine:
             "q_stars_pts": q_stars_pts,
             "q_stars_ast": q_stars_ast,
             "q_stars_reb": q_stars_reb,
+            "next_playmakers": next_playmakers,
         }
 
     # ------------------------------------------------------------------
@@ -701,6 +714,7 @@ class InjuryVacuumEngine:
 
         team_vac = self._team_out_summary(team_abbr, team_roster, team_inj, exclude_norm=target_norm)
         opp_vac = self._team_out_summary(opp_abbr, opp_roster, opp_inj) if opp_roster else None
+        is_next_playmaker = target_norm in team_vac["next_playmakers"]
 
         score_delta = 0
         gate = "PASS"
@@ -711,41 +725,42 @@ class InjuryVacuumEngine:
             if gate == "PASS":
                 gate = "DOWNGRADE_YELLOW"
 
-        # 1. PLAYMAKER / ASSIST VACUUM + STAR Q-WATCH
+        # 1. PLAYMAKER / ASSIST VACUUM + NEXT-MAN-UP + STAR Q-WATCH
         if stat_key in AST_MARKETS:
             ast_out_names = [_short_name(p["name"]) for p in sorted(team_vac["out_players"], key=lambda x: x["ast"], reverse=True) if p["ast"] >= 2.5][:3]
             who = " + ".join(ast_out_names) if ast_out_names else "key playmakers"
+            role_tag = " [Next-Man-Up Guard]" if is_next_playmaker else ""
 
             if team_vac["top3_ast_out"] >= 2 or team_vac["missing_ast"] >= 9.0:
                 if side_l == "under" and target_mpg >= 18.0 and target_pos != "C":
-                    score_delta -= 25
-                    if ev_pct < 7.5:
+                    score_delta -= (30 if is_next_playmaker else 25)
+                    if ev_pct < (8.5 if is_next_playmaker else 7.5):
                         downgrade()
-                        flags.append(f"VETO: Playmaker Vacuum ({who} OUT, -{team_vac['missing_ast']} APG · needs 7.5%+ EV)")
+                        flags.append(f"VETO: Playmaker Vacuum{role_tag} ({who} OUT, -{team_vac['missing_ast']} APG)")
                     else:
-                        flags.append(f"Playmaker Vacuum ({who} OUT) — high EV override")
+                        flags.append(f"Playmaker Vacuum{role_tag} ({who} OUT) — high EV override")
                 elif side_l == "over" and target_pos != "C":
-                    score_delta += 12
-                    flags.append(f"Playmaker Vacuum Boost ({who} OUT, -{team_vac['missing_ast']} APG)")
+                    score_delta += (16 if is_next_playmaker else 10)
+                    flags.append(f"Playmaker Vacuum Boost{role_tag} ({who} OUT, -{team_vac['missing_ast']} APG)")
 
             elif team_vac["top1_ast_out"] or team_vac["missing_ast"] >= 5.5:
                 if side_l == "under" and target_mpg >= 18.0 and target_pos != "C":
-                    score_delta -= 12
-                    if ev_pct < 5.5:
+                    score_delta -= (16 if is_next_playmaker else 12)
+                    if ev_pct < (6.5 if is_next_playmaker else 5.5):
                         downgrade()
-                        flags.append(f"Primary Creator OUT ({who} · needs 5.5%+ EV)")
+                        flags.append(f"Primary Creator OUT{role_tag} ({who})")
                 elif side_l == "over" and target_pos != "C":
-                    score_delta += 6
-                    flags.append(f"Primary Creator OUT Boost ({who})")
+                    score_delta += (10 if is_next_playmaker else 5)
+                    flags.append(f"Primary Creator OUT Boost{role_tag} ({who})")
 
             if team_vac["q_stars_ast"] and side_l == "under" and target_mpg >= 18.0 and target_pos != "C":
                 q_lbl = ", ".join(f"{_short_name(p['name'])} ({p['ast']} APG)" for p in team_vac["q_stars_ast"][:2])
-                score_delta -= 10
+                score_delta -= (13 if is_next_playmaker else 10)
                 if ev_pct < 6.5:
                     downgrade()
-                flags.append(f"Q-Watch: {q_lbl} Questionable")
+                flags.append(f"Q-Watch{role_tag}: {q_lbl} Questionable")
 
-        # 2. SCORING / USAGE VACUUM + STAR Q-WATCH (The Brunson/KAT Fix)
+        # 2. SCORING / USAGE VACUUM + STAR Q-WATCH
         if stat_key in PTS_MARKETS:
             pts_out_names = [_short_name(p["name"]) for p in sorted(team_vac["out_players"], key=lambda x: x["pts"], reverse=True) if p["pts"] >= 12.0][:3]
             who = " + ".join(pts_out_names) if pts_out_names else "top scorers"
@@ -860,7 +875,6 @@ class InjuryVacuumEngine:
 
         team_inj = injuries.get(team_abbr, [])
 
-        # Target player safety net
         for inj in team_inj:
             if inj["norm"] == target_norm:
                 if inj["severity"] in ("HARD_OUT", "DOUBTFUL"):
@@ -920,7 +934,6 @@ class InjuryVacuumEngine:
             if gate == "PASS":
                 gate = "DOWNGRADE_YELLOW"
 
-        # 1. Starting QB Out impact on Receiving props
         if qb1_out and stat_key in NFL_REC_MARKETS:
             qb_lbl = _short_name(qb1_out["name"])
             if side_l == "over":
@@ -932,7 +945,6 @@ class InjuryVacuumEngine:
                 score_delta += 8
                 flags.append(f"QB1 OUT ({qb_lbl} — Under boost)")
 
-        # 2. Target / Receiving Vacuum
         if stat_key in NFL_REC_MARKETS:
             if out_rec:
                 who = " + ".join(_short_name(p["name"]) for p in out_rec[:2])
@@ -953,7 +965,6 @@ class InjuryVacuumEngine:
                     downgrade()
                 flags.append(f"Q-Watch: {q_lbl} Questionable")
 
-        # 3. Backfield / Carry Vacuum
         if stat_key in NFL_RUSH_MARKETS:
             if out_rb1:
                 rb_lbl = _short_name(out_rb1["name"])
@@ -972,7 +983,6 @@ class InjuryVacuumEngine:
                     downgrade()
                 flags.append(f"Q-Watch: RB1 {rb_lbl} Questionable")
 
-        # 4. QB Passing Yards with top WR/TE out
         if stat_key in NFL_PASS_MARKETS and out_rec:
             who = " + ".join(_short_name(p["name"]) for p in out_rec[:2])
             if side_l == "over":
