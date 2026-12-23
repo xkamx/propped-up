@@ -6,6 +6,7 @@ import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
 
 import requests
@@ -25,6 +26,7 @@ from modules.weather_gate import WeatherGateEngine
 # ==============================================================================
 PROPLINE_API_KEY = os.environ.get("PROPLINE_API_KEY", "").strip()
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
+LOCK_SHORTCUT_URL = os.environ.get("LOCK_SHORTCUT_URL", "").strip().rstrip("/")
 ALERTS_ENABLED = os.environ.get("ALERTS_ENABLED", "true").strip().lower() != "false"
 ACTIVE_BANKROLL = float(os.environ.get("ACTIVE_BANKROLL") or "14.58")
 FORCE_RUN = os.environ.get("FORCE_RUN", "false").strip().lower() == "true"
@@ -787,7 +789,7 @@ def check_watchdog_for_event(
                 if len(pairs) >= 3:
                     curr_lines[f"{mkey}|{point:g}"] = round(weighted_median(pairs), 4)
 
-        # Automated Pre-Tip CLV Snapshot (continuously refreshes inside final 25m for sharpest close)
+        # Automated Pre-Tip CLV Snapshot (refreshes inside final 25m for sharpest close)
         if 0.0 < minutes_to_tip <= CLV_CAPTURE_WINDOW_MIN and curr_lines:
             clv_log[entry_id] = {
                 "captured_at_et": datetime.now(ET_TZ).strftime("%Y-%m-%d %H:%M:%S ET"),
@@ -1125,7 +1127,7 @@ def compute_v2_verdict(
 
 
 # ==============================================================================
-# STATE & NOTIFICATIONS
+# STATE & NOTIFICATIONS (WITH 1-TAP HTTP SHORTCUTS LOCK BUTTON)
 # ==============================================================================
 def load_state() -> dict:
     if not STATE_FILE.exists():
@@ -1143,15 +1145,45 @@ def save_state(state: dict) -> None:
     STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
 
 
-def send_ntfy(title: str, body: str, priority: int = 3) -> None:
+def build_lock_actions(item: dict) -> list[dict] | None:
+    if not LOCK_SHORTCUT_URL:
+        return None
+    note = f"{item['side_short']}{item['point']:g} {item['market']} @ {fmt_am(item['price'])}"
+    params = urlencode(
+        {
+            "sport": item["v2_sport"],
+            "matchup": item["matchup_tag"],
+            "player": item["player"],
+            "note": note,
+        },
+        quote_via=quote,
+    )
+    return [
+        {
+            "action": "view",
+            "label": "🔒 Lock Bet",
+            "url": f"{LOCK_SHORTCUT_URL}?{params}",
+        }
+    ]
+
+
+def send_ntfy(
+    title: str,
+    body: str,
+    priority: int = 3,
+    actions: list[dict] | None = None,
+) -> None:
+    payload: dict = {
+        "topic": NTFY_TOPIC,
+        "title": title,
+        "message": body,
+        "priority": priority,
+    }
+    if actions:
+        payload["actions"] = actions
     resp = requests.post(
         "https://ntfy.sh",
-        json={
-            "topic": NTFY_TOPIC,
-            "title": title,
-            "message": body,
-            "priority": priority,
-        },
+        json=payload,
         timeout=15,
     )
     resp.raise_for_status()
@@ -1268,7 +1300,6 @@ def scan_sport(
                     side = (out.get("name") or "").strip().lower()
                     if side not in ("over", "under"):
                         continue
-                    # Drop thin exchange top-of-book quotes (<$50) when liquidity metadata is present
                     liq = out.get("liquidity")
                     if liq is not None:
                         try:
@@ -1524,17 +1555,18 @@ def main() -> None:
             nhl_stats = engines["matchup"]._ensure_nhl_team_stats(today_et)
             stat_def_ready = sum(1 for t in nba_ranks.values() if t.get("opp_reb_rank"))
             hist_cnt = len(engines["vacuum"].injury_history.get("active_out", {}))
+            lock_btn_status = "ON" if LOCK_SHORTCUT_URL else "OFF"
 
             send_ntfy(
                 title="🟢 Scanner V2.6 Test OK",
                 body=(
                     f"Roll ${ACTIVE_BANKROLL:.2f} · Stake ${stake:.2f} · Alerts {ALERTS_ENABLED}\n"
-                    f"Card ({today_iso}): {len(card_entries)}/{max_b} locked · Watchdog+CLV ON · Cache: {STATE_DIR}\n"
+                    f"Card ({today_iso}): {len(card_entries)}/{max_b} locked · Watchdog+CLV ON · LockBtn {lock_btn_status}\n"
                     f"Inj: NBA {'OK' if nba_inj_ok else 'FAIL'} ({len(nba_inj)}) · NFL {'OK' if nfl_inj_ok else 'FAIL'} ({len(nfl_inj)}) · Hist {hist_cnt}\n"
                     f"Profiles: NBA {len(nba_profiles)}t · NFL {len(nfl_profiles)}t · FTr {len(nba_stats)}\n"
                     f"Matchups: NBA Stat-D {stat_def_ready}/30t · NHL Shot-D {len(nhl_stats)}t"
                 ),
-                priority=3,
+                priority=4,
             )
             print("V2.6 test notification sent successfully.")
             return
@@ -1590,7 +1622,12 @@ def main() -> None:
 
         for item in to_send:
             title, body = format_v2_notification(item, stake)
-            send_ntfy(title=title, body=body, priority=item["priority"])
+            send_ntfy(
+                title=title,
+                body=body,
+                priority=item["priority"],
+                actions=build_lock_actions(item),
+            )
             state[item["dedupe_key"]] = {
                 "ts": now_ts,
                 "ev": item["ev_pct"],
