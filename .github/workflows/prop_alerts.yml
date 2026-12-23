@@ -1,24 +1,31 @@
-name: Compounding Prop Alerts
+name: Compounding Prop Scanner V2.6
 
 on:
   schedule:
-    # Runs at :02, :17, :32, :47 from 10:02 AM to 10:47 PM ET (auto-handles EST/EDT)
-    - cron: "2,17,32,47 10-22 * * *"
-      timezone: "America/New_York"
+    # Runs every 15 minutes (scanner.py enforces 10:00 AM - 11:00 PM ET quiet hours)
+    - cron: "*/15 * * * *"
   workflow_dispatch:
     inputs:
+      force_run:
+        description: "Bypass quiet hours and ALERTS_ENABLED"
+        required: false
+        default: false
+        type: boolean
       send_test_notification:
-        description: "Send a test notification to your phone right now"
-        type: boolean
+        description: "Send a health-check test ping to ntfy"
+        required: false
         default: false
-      force_run_now:
-        description: "Run a live scan immediately (ignores quiet hours & ALERTS_ENABLED)"
         type: boolean
-        default: false
+
+concurrency:
+  group: compounding-prop-scanner
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 jobs:
   scan:
-    if: ${{ github.event_name == 'workflow_dispatch' || vars.ALERTS_ENABLED != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -27,34 +34,32 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: |
+          if [ -f requirements.txt ]; then
+            pip install --no-cache-dir -r requirements.txt
+          else
+            pip install --no-cache-dir requests tzdata
+          fi
 
-      - name: Restore state & 12h NBA stats cache
-        uses: actions/cache/restore@v4
+      - name: Restore and save scanner state cache
+        uses: actions/cache@v4
         with:
           path: state
-          key: prop-alerts-state-${{ github.run_id }}
+          key: scanner-state-${{ github.run_id }}
           restore-keys: |
-            prop-alerts-state-
+            scanner-state-
 
-      - name: Run Compounding Prop Scanner
+      - name: Run Prop Scanner V2.6
         env:
           PROPLINE_API_KEY: ${{ secrets.PROPLINE_API_KEY }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           ALERTS_ENABLED: ${{ vars.ALERTS_ENABLED }}
           ACTIVE_BANKROLL: ${{ vars.ACTIVE_BANKROLL }}
-          TEST_PING: ${{ inputs.send_test_notification }}
-          FORCE_RUN: ${{ inputs.force_run_now }}
+          LOCK_SHORTCUT_URL: ${{ vars.LOCK_SHORTCUT_URL }}
           SCANNER_CACHE_DIR: state
-
+          FORCE_RUN: ${{ inputs.force_run || 'false' }}
+          TEST_PING: ${{ inputs.send_test_notification || 'false' }}
         run: python scanner.py
-
-      - name: Save state & 12h NBA stats cache
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: state
-          key: prop-alerts-state-${{ github.run_id }}
