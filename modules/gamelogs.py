@@ -1,9 +1,10 @@
 """
 modules/gamelogs.py
-Module 1 of Scanner V2.6: L10/L5 Game-Log Floor, Volatility, & Minutes-Shift Engine
+Module 1 of Scanner V2.7: L10/L5 Game-Log Floor, Volatility, Post-Trade Hygiene, & Under Margin Engine
 - Covers NBA (PTS/REB/AST/3PM/combos), NHL (SOG & Goalie Saves), and NFL (Pass/Rush/Rec)
+- Current-team / post-trade log filter (flags <5 current-team games as small-sample)
+- Low-integer Under median cushion & 32+ MPG starter guardrail in non-blowout spreads
 - Symmetric L3 vs. L10 NBA minutes-shift gate (+/- 5.0 MPG requires 8.0%+ EV AND sharp_count >= 1)
-- Exposes l10_hit_pct / l10_mpg / l3_mpg cleanly to scanner.py for cross-module 3PM & blowout checks
 Zero API keys and zero extra pip dependencies. Persists caches inside SCANNER_CACHE_DIR (default: state).
 """
 
@@ -24,13 +25,13 @@ CACHE_DIR = Path(os.getenv("SCANNER_CACHE_DIR", "state"))
 GAMELOGS_CACHE_PATH = CACHE_DIR / "gamelogs_cache.json"
 ID_MAP_CACHE_PATH = CACHE_DIR / "player_id_map_cache.json"
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 LOG_TTL_SECONDS = 6 * 3600
 ID_MAP_TTL_SECONDS = 24 * 3600
 REQUEST_PAUSE_SECONDS = 0.25
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; PropScannerV26/2.6)",
+    "User-Agent": "Mozilla/5.0 (compatible; PropScannerV27/2.7)",
     "Accept": "application/json",
 }
 
@@ -58,6 +59,20 @@ NFL_MARKETS: Dict[str, str] = {
     "player_receptions": "REC", "receptions": "REC", "rec": "REC",
 }
 
+TEAM_ABBR_FIXES: Dict[str, Dict[str, str]] = {
+    "nba": {
+        "GS": "GSW", "NO": "NOP", "NY": "NYK", "SA": "SAS",
+        "WSH": "WAS", "BRK": "BKN", "CHO": "CHA",
+    },
+    "nfl": {
+        "GNB": "GB", "KAN": "KC", "LVR": "LV", "NWE": "NE",
+        "NOR": "NO", "SFO": "SF", "TAM": "TB", "JAC": "JAX", "WSH": "WAS",
+    },
+    "nhl": {
+        "LA": "LAK", "NJ": "NJD", "SJ": "SJS", "TB": "TBL", "WAS": "WSH",
+    },
+}
+
 
 def normalize_name(name: str) -> str:
     if not name:
@@ -71,6 +86,16 @@ def normalize_name(name: str) -> str:
     while len(tokens) > 2 and tokens[-1] in suffixes:
         tokens.pop()
     return " ".join(tokens)
+
+
+def _normalize_team_abbr(raw: Any, sport: str) -> str:
+    if not raw:
+        return ""
+    s = re.sub(r"[^A-Z0-9]", "", str(raw).upper()).strip()
+    if not s:
+        return ""
+    fixes = TEAM_ABBR_FIXES.get(sport.lower(), {})
+    return fixes.get(s, s[:3])
 
 
 def _parse_float(val: Any, take_first_if_dash: bool = False) -> float:
@@ -121,7 +146,7 @@ def _save_json(path: Path, data: Dict[str, Any]) -> None:
 
 
 class GameLogEngine:
-    """Evaluates L10/L5 hit rates, medians, splits, and NBA minutes shifts across NBA/NHL/NFL."""
+    """Evaluates L10/L5 hit rates, medians, splits, post-trade filters, and Under guardrails."""
 
     def __init__(self, session: Optional[requests.Session] = None) -> None:
         self.session = session or requests.Session()
@@ -320,9 +345,13 @@ class GameLogEngine:
             self._dirty_ids = True
         return best_id
 
-    def _extract_espn_events_list(self, payload: Dict[str, Any]) -> List[Tuple[str, Optional[bool], List[Any]]]:
+    def _extract_espn_events_list(
+        self,
+        payload: Dict[str, Any],
+        sport: str,
+    ) -> List[Tuple[str, Optional[bool], str, List[Any]]]:
         events_meta = payload.get("events") or {}
-        rows: List[Tuple[str, str, Optional[bool], List[Any]]] = []
+        rows: List[Tuple[str, str, Optional[bool], str, List[Any]]] = []
         seen_eids: set[str] = set()
 
         for st in payload.get("seasonTypes") or []:
@@ -339,10 +368,19 @@ class GameLogEngine:
                     gdate = str(meta.get("gameDate") or "")
                     at_vs = str(meta.get("atVs") or "").strip().lower()
                     is_home: Optional[bool] = True if at_vs == "vs" else (False if at_vs == "@" else None)
-                    rows.append((gdate, eid, is_home, stats))
+
+                    raw_team = ""
+                    t_obj = meta.get("team")
+                    if isinstance(t_obj, dict):
+                        raw_team = t_obj.get("abbreviation") or t_obj.get("shortDisplayName") or ""
+                    elif isinstance(t_obj, str):
+                        raw_team = t_obj
+                    g_team = _normalize_team_abbr(raw_team, sport)
+
+                    rows.append((gdate, eid, is_home, g_team, stats))
 
         rows.sort(key=lambda x: x[0], reverse=True)
-        return [(gdate, is_home, stats) for gdate, _, is_home, stats in rows]
+        return [(gdate, is_home, g_team, stats) for gdate, _, is_home, g_team, stats in rows]
 
     def _fetch_nba_logs(self, player_name: str) -> List[Dict[str, Any]]:
         p_norm = normalize_name(player_name)
@@ -364,10 +402,10 @@ class GameLogEngine:
 
         names = [str(n).lower() for n in (data.get("names") or [])]
         labels = [str(lb).upper() for lb in (data.get("labels") or [])]
-        raw_rows = self._extract_espn_events_list(data)
+        raw_rows = self._extract_espn_events_list(data, "nba")
 
         games: List[Dict[str, Any]] = []
-        for gdate, is_home, stats in raw_rows[:20]:
+        for gdate, is_home, g_team, stats in raw_rows[:20]:
             s_by_name = {names[i]: stats[i] for i in range(min(len(names), len(stats)))}
             s_by_lbl = {labels[i]: stats[i] for i in range(min(len(labels), len(stats)))}
 
@@ -385,7 +423,7 @@ class GameLogEngine:
             tpm = _parse_float(raw_3pt, take_first_if_dash=True)
 
             games.append({
-                "date": gdate[:10], "is_home": is_home, "min": round(mins, 1),
+                "date": gdate[:10], "team": g_team, "is_home": is_home, "min": round(mins, 1),
                 "PTS": pts, "REB": reb, "AST": ast, "3PM": tpm,
                 "PRA": pts + reb + ast, "P+R": pts + reb, "P+A": pts + ast, "R+A": reb + ast,
             })
@@ -414,14 +452,14 @@ class GameLogEngine:
             return cached.get("games", []) if cached else []
 
         names = [str(n).lower() for n in (data.get("names") or [])]
-        raw_rows = self._extract_espn_events_list(data)
+        raw_rows = self._extract_espn_events_list(data, "nfl")
 
         games: List[Dict[str, Any]] = []
-        for gdate, is_home, stats in raw_rows[:16]:
+        for gdate, is_home, g_team, stats in raw_rows[:16]:
             if not names:
                 continue
             s_map = {names[i]: stats[i] for i in range(min(len(names), len(stats)))}
-            entry: Dict[str, Any] = {"date": gdate[:10], "is_home": is_home, "min": 0.0}
+            entry: Dict[str, Any] = {"date": gdate[:10], "team": g_team, "is_home": is_home, "min": 0.0}
             has_any = False
             for src_k, dst_k in (
                 ("passingyards", "PASS_YDS"),
@@ -462,6 +500,7 @@ class GameLogEngine:
             hr = str(g.get("homeRoadFlag") or "").upper()
             is_home: Optional[bool] = True if hr == "H" else (False if hr == "R" else None)
             toi = _parse_minutes(g.get("toi"))
+            g_team = _normalize_team_abbr(g.get("teamAbbrev"), "nhl")
 
             if stat_key == "SAVES":
                 sa = _parse_float(g.get("shotsAgainst"))
@@ -471,11 +510,17 @@ class GameLogEngine:
                 if sa <= 0.0 and toi <= 0.0:
                     continue
                 saves_val = _parse_float(g.get("saves")) if g.get("saves") is not None else max(0.0, sa - ga)
-                games.append({"date": str(g.get("gameDate") or "")[:10], "is_home": is_home, "min": round(toi, 1), "SAVES": saves_val})
+                games.append({
+                    "date": str(g.get("gameDate") or "")[:10], "team": g_team,
+                    "is_home": is_home, "min": round(toi, 1), "SAVES": saves_val,
+                })
             else:
                 if toi <= 0.0:
                     continue
-                games.append({"date": str(g.get("gameDate") or "")[:10], "is_home": is_home, "min": round(toi, 1), "SOG": _parse_float(g.get("shots"))})
+                games.append({
+                    "date": str(g.get("gameDate") or "")[:10], "team": g_team,
+                    "is_home": is_home, "min": round(toi, 1), "SOG": _parse_float(g.get("shots")),
+                })
 
         if games:
             self.logs_cache["players"][cache_key] = {"ts": now, "games": games}
@@ -492,10 +537,19 @@ class GameLogEngine:
         ev_pct: float,
         is_home: Optional[bool] = None,
         sharp_count: int = 0,
+        team: Optional[str] = None,
+        spread_val: Optional[float] = None,
+        **kwargs: Any,
     ) -> Dict[str, Any]:
         sport_l = (sport or "").lower().strip()
         mkt_l = (market or "").lower().strip()
         side_l = (side or "").lower().strip()
+
+        # Flexible kwarg acceptance for V2.7 scanner.py interoperability
+        if not team:
+            team = kwargs.get("current_team") or kwargs.get("player_team") or kwargs.get("p_team")
+        if spread_val is None and "spread" in kwargs:
+            spread_val = kwargs.get("spread")
 
         if sport_l == "nba":
             stat_key = NBA_MARKETS.get(mkt_l)
@@ -513,9 +567,42 @@ class GameLogEngine:
             return {"available": False, "score_delta": 0, "gate": "PASS", "reasons": [], "summary": ""}
 
         valid_games = [g for g in games if stat_key in g]
+
+        # V2.7: Post-Trade / Current-Team Log Hygiene
+        post_trade_filtered = False
+        tagged_games = [g for g in valid_games if g.get("team")]
+        if tagged_games:
+            target_team = _normalize_team_abbr(team, sport_l) if team else ""
+            if not target_team:
+                latest_team = tagged_games[0]["team"]
+                if any(g["team"] != latest_team for g in tagged_games[:10]):
+                    target_team = latest_team
+            if target_team:
+                team_only = [g for g in valid_games if g.get("team") == target_team]
+                if len(team_only) < len(valid_games):
+                    valid_games = team_only
+                    post_trade_filtered = True
+
         if len(valid_games) < 4:
+            if post_trade_filtered:
+                gate_ss = "DOWNGRADE_YELLOW" if ev_pct < 6.5 else "PASS"
+                reason_ss = [f"Post-trade small sample ({len(valid_games)}g with team)"] if gate_ss == "DOWNGRADE_YELLOW" else []
+                return {
+                    "available": False,
+                    "sample_size": len(valid_games),
+                    "post_trade_filtered": True,
+                    "score_delta": -6,
+                    "gate": gate_ss,
+                    "reasons": reason_ss,
+                    "summary": f"Floor: Post-trade sample ({len(valid_games)}g)",
+                }
             return {
-                "available": False, "score_delta": 0, "gate": "PASS", "reasons": [],
+                "available": False,
+                "sample_size": len(valid_games),
+                "post_trade_filtered": False,
+                "score_delta": 0,
+                "gate": "PASS",
+                "reasons": [],
                 "summary": f"Floor: Small sample ({len(valid_games)}g)",
             }
 
@@ -540,6 +627,12 @@ class GameLogEngine:
         gate = "PASS"
         reasons: List[str] = []
 
+        if post_trade_filtered and n10 < 5:
+            score_delta -= 4
+            if ev_pct < 5.5:
+                gate = "DOWNGRADE_YELLOW"
+                reasons.append(f"Post-trade small sample ({n10}g with team)")
+
         if l10_pct >= 80:
             score_delta += 10
         elif l10_pct >= 70:
@@ -550,16 +643,16 @@ class GameLogEngine:
             score_delta -= 22
             if ev_pct < 8.0:
                 gate = "DOWNGRADE_YELLOW"
-                reasons.append(f"Weak L10/L5 floor ({l10_pct}% / {l5_pct}% · needs 8.0%+ EV)")
+                reasons.append(f"Weak L{n10}/L{n5} floor ({l10_pct}% / {l5_pct}% · needs 8.0%+ EV)")
         elif l10_pct < 40:
             score_delta -= 14
             if ev_pct < 6.5:
                 gate = "DOWNGRADE_YELLOW"
-                reasons.append(f"Weak L10 floor ({l10_pct}% · needs 6.5%+ EV)")
+                reasons.append(f"Weak L{n10} floor ({l10_pct}% · needs 6.5%+ EV)")
         elif l10_pct < 50 and l5_pct <= 40:
             score_delta -= 6
 
-        margin = (med - line) if side_l == "over" else (line - med)
+        margin = round((med - line) if side_l == "over" else (line - med), 2)
         if margin >= 1.5 or (line >= 10.0 and margin >= line * 0.12):
             score_delta += 3
         elif margin <= -1.5 or (line >= 10.0 and margin <= -line * 0.12):
@@ -578,7 +671,7 @@ class GameLogEngine:
                 elif sp_pct <= 25:
                     score_delta -= 3
 
-        # NBA L3 vs. L10 Minutes-Shift Gate (V2.6: requires 8.0%+ EV AND sharp_count >= 1 to override)
+        # NBA L3 vs. L10 Minutes-Shift Gate + V2.7 Low-Integer / High-Min Under Guardrail
         min_str = ""
         l10_mpg = l3_mpg = min_diff = 0.0
         if sport_l == "nba":
@@ -610,13 +703,34 @@ class GameLogEngine:
                     else:
                         score_delta += 6
                         min_str = f"{l10_mpg:.1f}m (↓L3 {l3_mpg:.1f}m)"
+
+            # V2.7 Low-Integer Under Median Cushion & 32+ MPG Starter Guardrail
+            if side_l == "under" and line <= 4.5:
+                if margin <= 0.0 and l10_pct < 60:
+                    score_delta -= 10
+                    if ev_pct < 6.5:
+                        gate = "DOWNGRADE_YELLOW"
+                        reasons.append(f"Thin Under cushion (Med {med:g} vs U{line:g} · needs 6.5%+ EV)")
+                elif margin < 0.5 and l10_pct < 60:
+                    score_delta -= 5
+
+                non_blowout = (spread_val is None) or (abs(float(spread_val)) < 8.0)
+                if l10_mpg >= 32.0 and non_blowout:
+                    score_delta -= 8
+                    if margin < 1.0 and ev_pct < 6.5:
+                        gate = "DOWNGRADE_YELLOW"
+                        reasons.append(
+                            f"High-min low-line Under ({l10_mpg:.1f}m starter, Med {med:g} vs U{line:g})"
+                        )
+
         elif sport_l == "nhl" and stat_key == "SOG":
             l10_toi = [float(g.get("min", 0.0)) for g in l10_games if g.get("min", 0.0) > 0]
             if l10_toi:
                 min_str = f"{sum(l10_toi) / len(l10_toi):.1f}m TOI"
 
+        trade_tag = " [New Team]" if post_trade_filtered else ""
         parts = [
-            f"Floor: L{n10} {l10_pct}% ({l10_hits}/{n10})",
+            f"Floor{trade_tag}: L{n10} {l10_pct}% ({l10_hits}/{n10})",
             f"L{n5} {l5_pct}%",
             f"Med {med:g} (Avg {avg:g})",
         ]
@@ -627,10 +741,13 @@ class GameLogEngine:
 
         return {
             "available": True,
+            "sample_size": n10,
+            "post_trade_filtered": post_trade_filtered,
             "l10_hit_pct": l10_pct,
             "l5_hit_pct": l5_pct,
             "median": med,
             "avg": avg,
+            "margin": margin,
             "l10_mpg": l10_mpg,
             "l3_mpg": l3_mpg,
             "min_diff": min_diff,
