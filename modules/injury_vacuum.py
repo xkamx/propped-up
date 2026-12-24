@@ -1,11 +1,10 @@
 """
 modules/injury_vacuum.py
-Module 2 of Scanner V2.6: NBA & NFL Usage-Vacuum, Injury Freshness, Return Watch, & Star Q-Watch
+Module 2 of Scanner V2.7: Asymmetric NBA & NFL Usage-Vacuum, Pending Q/D Freeze, Freshness, & Return Watch
 - Unified hyphen-safe normalization + team-scoped last-name fallback
-- Injury Freshness ("Baked-In" 7d+ filter) with live recovery reconciliation (state/injury_history.json)
-- Star Returned detector (warns on teammate Overs when a top scorer/creator returns after 3+ days out)
-- Missing-star profile protection: avgMinutes + avgPoints pulls (gp >= 1) + nba_stats_cache merge
-- Full NBA + NFL (WR/TE target, RB1 carry, QB1 drag) vacuum & Star Q-Watch engines
+- V2.7 Pending Q/D Under Freeze: holds lock button when key teammates or opp centers are Q/D (>1.5h to tip)
+- V2.7 Asymmetric Under Guard: lowered 14.0 MPG threshold + HARD_VETO on severe fresh creator/scoring/glass vacuums
+- Exposes target_pos and target_rpg cleanly to scanner.py & matchup_rest.py for five-out long-rebound checks
 Zero API keys required. Persists caches inside SCANNER_CACHE_DIR (default: state).
 """
 
@@ -34,11 +33,13 @@ INJURIES_TTL_SECONDS = 10 * 60
 BAKED_IN_DAYS = 7
 RECENT_RETURN_DAYS = 3
 MIN_MISSED_FOR_RETURN_WATCH = 3
+QD_FREEZE_HOURS_NBA = 1.5
+QD_FREEZE_HOURS_NFL = 1.75
 REQUEST_PAUSE_SECONDS = 0.25
 ET_TZ = ZoneInfo("America/New_York")
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; PropScannerV26/2.6)",
+    "User-Agent": "Mozilla/5.0 (compatible; PropScannerV27/2.7)",
     "Accept": "application/json",
 }
 
@@ -234,7 +235,7 @@ def _lookup_roster_player(
 
 
 class InjuryVacuumEngine:
-    """Evaluates NBA & NFL teammate/opponent injury vacuums, freshness, returns, & Star Q-Watch."""
+    """Evaluates NBA & NFL teammate/opponent injury vacuums, Q/D freezes, freshness, & returns."""
 
     def __init__(self, session: Optional[requests.Session] = None) -> None:
         self.session = session or requests.Session()
@@ -254,7 +255,6 @@ class InjuryVacuumEngine:
         if isinstance(raw_hist, dict) and "active_out" in raw_hist:
             self.injury_history: Dict[str, Any] = raw_hist
         else:
-            # Clean migration from flat or empty history
             self.injury_history = {"active_out": {}, "recently_returned": {}}
         self.injury_history.setdefault("active_out", {})
         self.injury_history.setdefault("recently_returned", {})
@@ -299,7 +299,6 @@ class InjuryVacuumEngine:
         norm: str,
         espn_date_raw: Any,
     ) -> int:
-        """Track consecutive days OUT/DOUBTFUL; seeds first_seen with ESPN report date if older."""
         today = datetime.now(ET_TZ).date()
         today_iso = today.isoformat()
         key = f"{sport_key}:{team_abbr}:{norm}"
@@ -311,7 +310,6 @@ class InjuryVacuumEngine:
 
         rec = active_out.get(key)
         if not rec:
-            # Cold-start optimization: if ESPN's own injury timestamp is already older, honor it
             first_dt = espn_dt if (espn_dt and (today - espn_dt).days <= 180) else today
             active_out[key] = {
                 "first_seen": first_dt.isoformat(),
@@ -333,7 +331,6 @@ class InjuryVacuumEngine:
         return max(0, (today - first_dt).days)
 
     def _reconcile_recovered_players(self, sport_key: str, seen_out_keys: Set[str]) -> None:
-        """Clear players who left the injury report and flag multi-day returns for 3 days."""
         today = datetime.now(ET_TZ).date()
         today_iso = today.isoformat()
         prefix = f"{sport_key}:"
@@ -382,7 +379,6 @@ class InjuryVacuumEngine:
         url = "https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/statistics/byathlete"
         teams: Dict[str, Dict[str, Dict[str, Any]]] = {}
 
-        # Dual sort catches both high-minute regulars AND low-GP injured stars (Embiid/LeBron/Paolo)
         sort_passes = (
             ("general.avgMinutes:desc", 6),
             ("offensive.avgPoints:desc", 4),
@@ -460,7 +456,6 @@ class InjuryVacuumEngine:
                 if page >= int(pag.get("pages", page)):
                     break
 
-        # Merge enriched nba_stats_cache.json (schema_v >= 2) as an extra fallback
         stats_cache = _load_json(NBA_STATS_CACHE_PATH)
         for p_norm, st in (stats_cache.get("players") or {}).items():
             t_abbr = normalize_team(st.get("team", ""))
@@ -626,7 +621,6 @@ class InjuryVacuumEngine:
                     "baked_in": baked_in,
                 })
 
-        # Only reconcile recovered players when the league feed returned real data
         if by_team:
             self._reconcile_recovered_players(sport_key, seen_out_keys)
 
@@ -661,7 +655,7 @@ class InjuryVacuumEngine:
         return self._nfl_injuries_mem
 
     # ------------------------------------------------------------------
-    # 5. NBA Team Vacuum + Freshness + Star Return Summary
+    # 5. NBA Team Vacuum + Pending Q/D Watch + Star Return Summary
     # ------------------------------------------------------------------
     def _team_out_summary(
         self,
@@ -687,9 +681,13 @@ class InjuryVacuumEngine:
         baked_in_names: List[str] = []
         unprofiled_fresh_out: List[str] = []
         out_norms: Set[str] = set()
+
+        # V2.7 Broadened Q/D tracking (includes Doubtful as unsettled + rotation contributors)
         q_stars_pts: List[Dict[str, Any]] = []
         q_stars_ast: List[Dict[str, Any]] = []
         q_stars_reb: List[Dict[str, Any]] = []
+        q_rotation_starters: List[Dict[str, Any]] = []
+        opp_q_bigs: List[Dict[str, Any]] = []
 
         missing_ast = missing_pts = missing_reb = 0.0
         top3_ast_out = top2_pts_out = top3_reb_out = 0
@@ -700,7 +698,6 @@ class InjuryVacuumEngine:
                 continue
             prof = _lookup_roster_player(inj["norm"], roster_by_norm)
             if not prof:
-                # Only suspicious if roster cache looks incomplete AND injury is fresh
                 if (
                     inj["severity"] in ("HARD_OUT", "DOUBTFUL")
                     and not inj.get("baked_in")
@@ -709,14 +706,31 @@ class InjuryVacuumEngine:
                     unprofiled_fresh_out.append(_short_name(inj["name"]))
                 continue
 
-            if inj["severity"] in ("HARD_OUT", "DOUBTFUL"):
+            sev = inj["severity"]
+
+            # Track unsettled Q & DOUBTFUL tags for Under freeze logic
+            if sev in ("QUESTIONABLE", "DOUBTFUL"):
+                if prof["norm"] in top2_pts or prof["pts"] >= 14.0:
+                    q_stars_pts.append(prof)
+                if prof["norm"] in top3_ast or prof["ast"] >= 3.5:
+                    q_stars_ast.append(prof)
+                if prof["norm"] in top3_reb or prof["reb"] >= 5.5 or (prof.get("pos") in ("C", "PF") and prof["mpg"] >= 18.0):
+                    q_stars_reb.append(prof)
+                if prof["mpg"] >= 26.0:
+                    q_rotation_starters.append(prof)
+                if (top1_reb_player and prof["norm"] == top1_reb_player["norm"]) or (
+                    prof.get("pos") == "C" and prof["mpg"] >= 20.0
+                ) or prof["reb"] >= 7.0:
+                    opp_q_bigs.append(prof)
+
+            if sev in ("HARD_OUT", "DOUBTFUL"):
                 out_norms.add(prof["norm"])
                 if inj.get("baked_in"):
                     if prof["norm"] in top2_pts or prof["norm"] in top3_ast or prof["norm"] in top3_reb:
                         baked_in_names.append(_short_name(prof["name"]))
-                    continue  # 7+ day absences are baked into lines & L5/L10 logs
+                    continue
 
-                weight = 1.0 if inj["severity"] == "HARD_OUT" else 0.75
+                weight = 1.0 if sev == "HARD_OUT" else 0.75
                 out_players.append(prof)
                 missing_ast += prof["ast"] * weight
                 missing_pts += prof["pts"] * weight
@@ -733,15 +747,6 @@ class InjuryVacuumEngine:
                 if top1_reb_player and prof["norm"] == top1_reb_player["norm"] and top1_reb_player["reb"] >= 7.5:
                     top1_reb_out = True
 
-            elif inj["severity"] == "QUESTIONABLE":
-                if prof["norm"] in top2_pts and prof["pts"] >= 20.0:
-                    q_stars_pts.append(prof)
-                if prof["norm"] in top3_ast and prof["ast"] >= 5.5:
-                    q_stars_ast.append(prof)
-                if top1_reb_player and prof["norm"] == top1_reb_player["norm"] and prof["reb"] >= 8.5:
-                    q_stars_reb.append(prof)
-
-        # Recently returned star teammates (risk of inflated L5 logs on teammate Overs)
         ret_norms = self._get_recent_return_norms("nba", team_abbr)
         returned_stars = [
             p for p in rotation
@@ -775,6 +780,8 @@ class InjuryVacuumEngine:
             "q_stars_pts": q_stars_pts,
             "q_stars_ast": q_stars_ast,
             "q_stars_reb": q_stars_reb,
+            "q_rotation_starters": q_rotation_starters,
+            "opp_q_bigs": opp_q_bigs,
             "next_playmakers": {p["norm"] for p in active_guards[:2]},
         }
 
@@ -791,19 +798,21 @@ class InjuryVacuumEngine:
         side: str,
         ev_pct: float,
         injuries_by_team: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+        hours_to_tip: Optional[float] = None,
     ) -> Dict[str, Any]:
         sport_l = (sport or "").lower().strip()
         if sport_l == "nba":
             return self._evaluate_nba_vacuum(
-                player_name, team, opponent, market, side, ev_pct, injuries_by_team
+                player_name, team, opponent, market, side, ev_pct, injuries_by_team, hours_to_tip
             )
         if sport_l == "nfl":
             return self._evaluate_nfl_vacuum(
-                player_name, team, opponent, market, side, ev_pct, injuries_by_team
+                player_name, team, opponent, market, side, ev_pct, injuries_by_team, hours_to_tip
             )
         return {
             "available": False, "score_delta": 0, "gate": "PASS",
-            "flags": [], "has_fresh_pts_vacuum": False, "summary": "Vacuum: N/A",
+            "flags": [], "has_fresh_pts_vacuum": False, "freeze_lock": False,
+            "summary": "Vacuum: N/A",
         }
 
     def _evaluate_nba_vacuum(
@@ -815,12 +824,14 @@ class InjuryVacuumEngine:
         side: str,
         ev_pct: float,
         injuries_by_team: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+        hours_to_tip: Optional[float] = None,
     ) -> Dict[str, Any]:
         stat_key = MARKET_ALIASES.get(market.lower().strip())
         if not stat_key:
             return {
                 "available": False, "score_delta": 0, "gate": "PASS",
-                "flags": [], "has_fresh_pts_vacuum": False, "summary": "Vacuum: Unmapped stat",
+                "flags": [], "has_fresh_pts_vacuum": False, "freeze_lock": False,
+                "summary": "Vacuum: Unmapped stat",
             }
 
         team_abbr = normalize_team(team)
@@ -836,7 +847,8 @@ class InjuryVacuumEngine:
         if not team_roster:
             return {
                 "available": False, "score_delta": 0, "gate": "PASS",
-                "flags": [], "has_fresh_pts_vacuum": False, "summary": "Vacuum: No roster cache",
+                "flags": [], "has_fresh_pts_vacuum": False, "freeze_lock": False,
+                "summary": "Vacuum: No roster cache",
             }
 
         team_inj = injuries.get(team_abbr, [])
@@ -848,14 +860,14 @@ class InjuryVacuumEngine:
                     return {
                         "available": True, "score_delta": -50, "gate": "HARD_VETO",
                         "flags": [f"Target {inj['status']}"],
-                        "has_fresh_pts_vacuum": False,
+                        "has_fresh_pts_vacuum": False, "freeze_lock": True,
                         "summary": f"⚠️ VETO: {player_name} is {inj['status']}",
                     }
                 if inj["severity"] == "QUESTIONABLE" and side_l == "over":
                     return {
                         "available": True, "score_delta": -15, "gate": "DOWNGRADE_YELLOW",
                         "flags": [f"Target {inj['status']} on Over"],
-                        "has_fresh_pts_vacuum": False,
+                        "has_fresh_pts_vacuum": False, "freeze_lock": True,
                         "summary": f"⚠️ CAUTION: {player_name} is {inj['status']} (minutes risk on Over)",
                     }
 
@@ -867,6 +879,7 @@ class InjuryVacuumEngine:
 
         is_frontcourt = target_pos in ("C", "PF", "F") or target_rpg >= 4.5
         is_perimeter_guard = target_pos in ("PG", "SG", "G") and target_rpg < 4.0
+        is_early_for_qd = (hours_to_tip is None) or (hours_to_tip > QD_FREEZE_HOURS_NBA)
 
         team_vac = self._team_out_summary(team_abbr, team_roster, team_inj, exclude_norm=target_norm)
         opp_vac = self._team_out_summary(opp_abbr, opp_roster, opp_inj) if opp_roster else None
@@ -874,6 +887,7 @@ class InjuryVacuumEngine:
 
         score_delta = 0
         gate = "PASS"
+        freeze_lock = False
         flags: List[str] = []
 
         def downgrade() -> None:
@@ -881,13 +895,16 @@ class InjuryVacuumEngine:
             if gate == "PASS":
                 gate = "DOWNGRADE_YELLOW"
 
+        def hard_veto() -> None:
+            nonlocal gate
+            gate = "HARD_VETO"
+
         if team_vac["unprofiled_out"] and side_l == "under":
             score_delta -= 8
             if ev_pct < 5.5:
                 downgrade()
             flags.append(f"⚠️ Unprofiled OUT ({', '.join(team_vac['unprofiled_out'][:2])})")
 
-        # Star Returned caution on teammate Overs (recent L5 logs may be inflated)
         if team_vac["returned_stars"] and side_l == "over" and stat_key in (PTS_MARKETS | AST_MARKETS):
             ret_lbl = ", ".join(_short_name(p["name"]) for p in team_vac["returned_stars"][:2])
             score_delta -= 8
@@ -895,7 +912,7 @@ class InjuryVacuumEngine:
                 downgrade()
             flags.append(f"Star Returned ({ret_lbl} — usage compression risk)")
 
-        # 1. PLAYMAKER / ASSIST VACUUM + NEXT-MAN-UP + STAR Q-WATCH
+        # 1. PLAYMAKER / ASSIST VACUUM + NEXT-MAN-UP + Q/D FREEZE (V2.7: lowered to >=14.0 MPG)
         if stat_key in AST_MARKETS:
             ast_out_names = [
                 _short_name(p["name"])
@@ -906,35 +923,38 @@ class InjuryVacuumEngine:
             role_tag = " [Next-Man-Up Guard]" if is_next_playmaker else ""
 
             if team_vac["top3_ast_out"] >= 2 or team_vac["missing_ast"] >= 9.0:
-                if side_l == "under" and target_mpg >= 18.0 and target_pos != "C":
-                    score_delta -= (30 if is_next_playmaker else 25)
-                    if ev_pct < (8.5 if is_next_playmaker else 7.5):
-                        downgrade()
-                        flags.append(f"VETO: Playmaker Vacuum{role_tag} ({who} OUT, -{team_vac['missing_ast']} APG)")
+                if side_l == "under" and target_mpg >= 14.0 and target_pos != "C":
+                    score_delta -= (32 if is_next_playmaker else 26)
+                    if ev_pct < 9.0:
+                        hard_veto()
+                        flags.append(f"HARD VETO: Playmaker Vacuum{role_tag} ({who} OUT, -{team_vac['missing_ast']} APG)")
                     else:
+                        downgrade()
                         flags.append(f"Playmaker Vacuum{role_tag} ({who} OUT) — high EV override")
                 elif side_l == "over" and target_pos != "C":
                     score_delta += (16 if is_next_playmaker else 10)
                     flags.append(f"Playmaker Vacuum Boost{role_tag} ({who} OUT, -{team_vac['missing_ast']} APG)")
 
             elif team_vac["top1_ast_out"] or team_vac["missing_ast"] >= 5.5:
-                if side_l == "under" and target_mpg >= 18.0 and target_pos != "C":
-                    score_delta -= (16 if is_next_playmaker else 12)
-                    if ev_pct < (6.5 if is_next_playmaker else 5.5):
+                if side_l == "under" and target_mpg >= 14.0 and target_pos != "C":
+                    score_delta -= (18 if is_next_playmaker else 14)
+                    if ev_pct < (7.0 if is_next_playmaker else 6.0):
                         downgrade()
                         flags.append(f"Primary Creator OUT{role_tag} ({who})")
                 elif side_l == "over" and target_pos != "C":
                     score_delta += (10 if is_next_playmaker else 5)
                     flags.append(f"Primary Creator OUT Boost{role_tag} ({who})")
 
-            if team_vac["q_stars_ast"] and side_l == "under" and target_mpg >= 18.0 and target_pos != "C":
+            if team_vac["q_stars_ast"] and side_l == "under" and target_mpg >= 14.0 and target_pos != "C":
                 q_lbl = ", ".join(f"{_short_name(p['name'])} ({p['ast']} APG)" for p in team_vac["q_stars_ast"][:2])
-                score_delta -= (13 if is_next_playmaker else 10)
-                if ev_pct < 6.5:
+                score_delta -= (14 if is_next_playmaker else 11)
+                if ev_pct < 7.0:
                     downgrade()
-                flags.append(f"Q-Watch{role_tag}: {q_lbl} Questionable")
+                if is_early_for_qd:
+                    freeze_lock = True
+                flags.append(f"Q/D Watch{role_tag}: {q_lbl}")
 
-        # 2. SCORING / USAGE VACUUM + STAR Q-WATCH
+        # 2. SCORING / USAGE VACUUM + Q/D FREEZE (V2.7: lowered to >=14.0 MPG)
         has_fresh_pts_vacuum = bool(
             team_vac["top2_pts_out"] >= 1 or team_vac["missing_pts"] >= 20.0 or team_vac["q_stars_pts"]
         )
@@ -947,35 +967,38 @@ class InjuryVacuumEngine:
             who = " + ".join(pts_out_names) if pts_out_names else "top scorers"
 
             if team_vac["top2_pts_out"] >= 2 or team_vac["missing_pts"] >= 38.0:
-                if side_l == "under" and target_mpg >= 20.0:
-                    score_delta -= 20
-                    if ev_pct < 7.5:
-                        downgrade()
-                        flags.append(f"VETO: Scoring Vacuum ({who} OUT, -{team_vac['missing_pts']} PPG · needs 7.5%+ EV)")
+                if side_l == "under" and target_mpg >= 14.0:
+                    score_delta -= 24
+                    if ev_pct < 9.0:
+                        hard_veto()
+                        flags.append(f"HARD VETO: Scoring Vacuum ({who} OUT, -{team_vac['missing_pts']} PPG)")
                     else:
+                        downgrade()
                         flags.append(f"Scoring Vacuum ({who} OUT) — high EV override")
                 elif side_l == "over":
                     score_delta += 10
                     flags.append(f"Scoring Vacuum Boost ({who} OUT, -{team_vac['missing_pts']} PPG)")
 
             elif team_vac["top2_pts_out"] >= 1 and team_vac["missing_pts"] >= 22.0:
-                if side_l == "under" and target_mpg >= 20.0:
-                    score_delta -= 10
-                    if ev_pct < 5.0:
+                if side_l == "under" and target_mpg >= 14.0:
+                    score_delta -= 12
+                    if ev_pct < 5.5:
                         downgrade()
-                        flags.append(f"Usage Vacuum ({who} OUT · needs 5.0%+ EV)")
+                        flags.append(f"Usage Vacuum ({who} OUT · needs 5.5%+ EV)")
                 elif side_l == "over":
                     score_delta += 5
                     flags.append(f"Usage Vacuum Boost ({who} OUT)")
 
-            if team_vac["q_stars_pts"] and side_l == "under" and target_mpg >= 20.0:
+            if team_vac["q_stars_pts"] and side_l == "under" and target_mpg >= 14.0:
                 q_lbl = ", ".join(f"{_short_name(p['name'])} ({p['pts']} PPG)" for p in team_vac["q_stars_pts"][:2])
-                score_delta -= 10
-                if ev_pct < 6.5:
+                score_delta -= 11
+                if ev_pct < 7.0:
                     downgrade()
-                flags.append(f"Q-Watch: {q_lbl} Questionable")
+                if is_early_for_qd:
+                    freeze_lock = True
+                flags.append(f"Q/D Watch: {q_lbl}")
 
-        # 3. TEAMMATE GLASS / REBOUND VACUUM + STAR Q-WATCH
+        # 3. TEAMMATE GLASS / REBOUND VACUUM + Q/D FREEZE (covers wings & frontcourt >=3.5 RPG)
         if stat_key in REB_MARKETS:
             reb_out_names = [
                 _short_name(p["name"])
@@ -987,11 +1010,12 @@ class InjuryVacuumEngine:
             if team_vac["top3_reb_out"] >= 2 or team_vac["missing_reb"] >= 14.0 or team_vac["top1_reb_out"]:
                 if is_frontcourt:
                     if side_l == "under":
-                        score_delta -= 22
-                        if ev_pct < 7.5:
-                            downgrade()
-                            flags.append(f"VETO: Glass Vacuum ({who} OUT, -{team_vac['missing_reb']} RPG · needs 7.5%+ EV)")
+                        score_delta -= 24
+                        if ev_pct < 9.0:
+                            hard_veto()
+                            flags.append(f"HARD VETO: Glass Vacuum ({who} OUT, -{team_vac['missing_reb']} RPG)")
                         else:
+                            downgrade()
                             flags.append(f"Glass Vacuum ({who} OUT) — high EV override")
                     elif side_l == "over":
                         score_delta += 12
@@ -999,24 +1023,42 @@ class InjuryVacuumEngine:
                 elif is_perimeter_guard and side_l == "under":
                     flags.append(f"Frontcourt OUT ({who}) — low perimeter reb impact")
 
-            if team_vac["q_stars_reb"] and is_frontcourt and side_l == "under":
-                q_lbl = ", ".join(f"{_short_name(p['name'])} ({p['reb']} RPG)" for p in team_vac["q_stars_reb"][:1])
-                score_delta -= 10
-                if ev_pct < 6.5:
+            if team_vac["q_stars_reb"] and (is_frontcourt or target_rpg >= 3.5) and side_l == "under":
+                q_lbl = ", ".join(f"{_short_name(p['name'])} ({p['reb']} RPG)" for p in team_vac["q_stars_reb"][:2])
+                score_delta -= 12
+                if ev_pct < 7.0:
                     downgrade()
-                flags.append(f"Q-Watch: {q_lbl} Questionable")
+                if is_early_for_qd:
+                    freeze_lock = True
+                flags.append(f"Q/D Glass Watch: {q_lbl}")
 
-        # 4. OPPONENT STARTING BIG OUT
-        if stat_key in REB_MARKETS and opp_vac and opp_vac["top1_reb_out"] and is_frontcourt:
-            opp_big = _short_name(opp_vac["top1_reb_name"])
-            if side_l == "over":
-                score_delta += 10
-                flags.append(f"Opp #1 Glass OUT ({opp_abbr}: {opp_big})")
-            elif side_l == "under":
-                score_delta -= 14
-                if ev_pct < 6.0:
+        # 4. OPPONENT STARTING BIG OUT OR Q/D
+        if stat_key in REB_MARKETS and opp_vac:
+            if opp_vac["top1_reb_out"] and is_frontcourt:
+                opp_big = _short_name(opp_vac["top1_reb_name"])
+                if side_l == "over":
+                    score_delta += 10
+                    flags.append(f"Opp #1 Glass OUT ({opp_abbr}: {opp_big})")
+                elif side_l == "under":
+                    score_delta -= 14
+                    if ev_pct < 6.5:
+                        downgrade()
+                        flags.append(f"Opp #1 Glass OUT ({opp_abbr}: {opp_big} · risky big Under)")
+            elif opp_vac["opp_q_bigs"] and (is_frontcourt or target_rpg >= 3.5) and side_l == "under":
+                opp_q_lbl = ", ".join(_short_name(p["name"]) for p in opp_vac["opp_q_bigs"][:1])
+                score_delta -= 8
+                if is_early_for_qd:
+                    freeze_lock = True
                     downgrade()
-                    flags.append(f"Opp #1 Glass OUT ({opp_abbr}: {opp_big} · risky big Under)")
+                flags.append(f"Opp Big Q/D ({opp_abbr}: {opp_q_lbl})")
+
+        # 5. GENERAL HIGH-MINUTE STARTER Q/D FREEZE ON UNDERS (>1.5h to tip)
+        if side_l == "under" and is_early_for_qd and team_vac["q_rotation_starters"] and not freeze_lock:
+            st_lbl = ", ".join(_short_name(p["name"]) for p in team_vac["q_rotation_starters"][:2])
+            freeze_lock = True
+            score_delta -= 6
+            downgrade()
+            flags.append(f"Starter Q/D Pending ({st_lbl} — wait <=1.5h)")
 
         if team_vac["baked_in_names"] and not flags:
             summary = f"Vacuum: Baked-In ({', '.join(team_vac['baked_in_names'][:2])} 7d+)"
@@ -1027,8 +1069,11 @@ class InjuryVacuumEngine:
             "available": True,
             "score_delta": score_delta,
             "gate": gate,
+            "freeze_lock": freeze_lock,
             "flags": flags,
+            "target_pos": target_pos,
             "target_mpg": target_mpg,
+            "target_rpg": target_rpg,
             "has_fresh_pts_vacuum": has_fresh_pts_vacuum,
             "missing_team_ast": team_vac["missing_ast"],
             "missing_team_pts": team_vac["missing_pts"],
@@ -1038,7 +1083,7 @@ class InjuryVacuumEngine:
         }
 
     # ------------------------------------------------------------------
-    # 7. NFL Target, Carry, & QB Vacuum Engine (With Freshness Filter)
+    # 7. NFL Target, Carry, & QB Vacuum Engine (With Q/D Freeze & Freshness)
     # ------------------------------------------------------------------
     def _evaluate_nfl_vacuum(
         self,
@@ -1049,12 +1094,14 @@ class InjuryVacuumEngine:
         side: str,
         ev_pct: float,
         injuries_by_team: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+        hours_to_tip: Optional[float] = None,
     ) -> Dict[str, Any]:
         stat_key = MARKET_ALIASES.get(market.lower().strip())
         if not stat_key:
             return {
                 "available": False, "score_delta": 0, "gate": "PASS",
-                "flags": [], "has_fresh_pts_vacuum": False, "summary": "NFL Vacuum: Unmapped stat",
+                "flags": [], "has_fresh_pts_vacuum": False, "freeze_lock": False,
+                "summary": "NFL Vacuum: Unmapped stat",
             }
 
         team_abbr = normalize_nfl_team(team)
@@ -1067,7 +1114,8 @@ class InjuryVacuumEngine:
         if not roster:
             return {
                 "available": False, "score_delta": 0, "gate": "PASS",
-                "flags": [], "has_fresh_pts_vacuum": False, "summary": "NFL Vacuum: No roster cache",
+                "flags": [], "has_fresh_pts_vacuum": False, "freeze_lock": False,
+                "summary": "NFL Vacuum: No roster cache",
             }
 
         team_inj = injuries.get(team_abbr, [])
@@ -1077,14 +1125,14 @@ class InjuryVacuumEngine:
                     return {
                         "available": True, "score_delta": -50, "gate": "HARD_VETO",
                         "flags": [f"Target {inj['status']}"],
-                        "has_fresh_pts_vacuum": False,
+                        "has_fresh_pts_vacuum": False, "freeze_lock": True,
                         "summary": f"⚠️ VETO: {player_name} is {inj['status']}",
                     }
                 if inj["severity"] == "QUESTIONABLE" and side_l == "over":
                     return {
                         "available": True, "score_delta": -15, "gate": "DOWNGRADE_YELLOW",
                         "flags": [f"Target {inj['status']} on Over"],
-                        "has_fresh_pts_vacuum": False,
+                        "has_fresh_pts_vacuum": False, "freeze_lock": True,
                         "summary": f"⚠️ CAUTION: {player_name} is {inj['status']} (snap risk on Over)",
                     }
 
@@ -1110,7 +1158,14 @@ class InjuryVacuumEngine:
             if not prof:
                 continue
 
-            if inj["severity"] in ("HARD_OUT", "DOUBTFUL"):
+            sev = inj["severity"]
+            if sev in ("QUESTIONABLE", "DOUBTFUL"):
+                if prof["norm"] in top2_rec and (prof["rec_pg"] >= 4.0 or prof["rec_ypg"] >= 55.0):
+                    q_rec.append(prof)
+                if prof["norm"] == top1_rush and (prof["rush_att_pg"] >= 10.0 or prof["rush_ypg"] >= 45.0):
+                    q_rb1 = prof
+
+            if sev in ("HARD_OUT", "DOUBTFUL"):
                 if inj.get("baked_in"):
                     if prof["norm"] in top2_rec or prof["norm"] in (top1_rush, qb1):
                         baked_in_names.append(_short_name(prof["name"]))
@@ -1121,14 +1176,11 @@ class InjuryVacuumEngine:
                     out_rb1 = prof
                 if prof["norm"] == qb1:
                     qb1_out = prof
-            elif inj["severity"] == "QUESTIONABLE":
-                if prof["norm"] in top2_rec and (prof["rec_pg"] >= 5.0 or prof["rec_ypg"] >= 65.0):
-                    q_rec.append(prof)
-                if prof["norm"] == top1_rush and (prof["rush_att_pg"] >= 12.0 or prof["rush_ypg"] >= 55.0):
-                    q_rb1 = prof
 
+        is_early_for_qd = (hours_to_tip is None) or (hours_to_tip > QD_FREEZE_HOURS_NFL)
         score_delta = 0
         gate = "PASS"
+        freeze_lock = False
         flags: List[str] = []
 
         def downgrade() -> None:
@@ -1151,11 +1203,12 @@ class InjuryVacuumEngine:
             if out_rec:
                 who = " + ".join(_short_name(p["name"]) for p in out_rec[:2])
                 if side_l == "under":
-                    score_delta -= 18
-                    if ev_pct < 7.0:
-                        downgrade()
-                        flags.append(f"VETO: Target Vacuum ({who} OUT · needs 7.0%+ EV)")
+                    score_delta -= 20
+                    if ev_pct < 8.0:
+                        gate = "HARD_VETO"
+                        flags.append(f"HARD VETO: Target Vacuum ({who} OUT)")
                     else:
+                        downgrade()
                         flags.append(f"Target Vacuum ({who} OUT) — high EV override")
                 elif side_l == "over":
                     score_delta += 10
@@ -1163,27 +1216,31 @@ class InjuryVacuumEngine:
             if q_rec and side_l == "under":
                 q_lbl = ", ".join(f"{_short_name(p['name'])} ({p['rec_pg']} rec/g)" for p in q_rec[:2])
                 score_delta -= 10
-                if ev_pct < 6.5:
+                if ev_pct < 7.0:
                     downgrade()
-                flags.append(f"Q-Watch: {q_lbl} Questionable")
+                if is_early_for_qd:
+                    freeze_lock = True
+                flags.append(f"Q/D Watch: {q_lbl}")
 
         if stat_key in NFL_RUSH_MARKETS:
             if out_rb1:
                 rb_lbl = _short_name(out_rb1["name"])
                 if side_l == "under":
-                    score_delta -= 20
-                    if ev_pct < 7.5:
-                        downgrade()
-                        flags.append(f"VETO: Carry Vacuum (RB1 {rb_lbl} OUT · needs 7.5%+ EV)")
+                    score_delta -= 22
+                    if ev_pct < 8.5:
+                        gate = "HARD_VETO"
+                        flags.append(f"HARD VETO: Carry Vacuum (RB1 {rb_lbl} OUT)")
                 elif side_l == "over":
                     score_delta += 12
                     flags.append(f"Carry Vacuum Boost (RB1 {rb_lbl} OUT)")
             elif q_rb1 and side_l == "under":
                 rb_lbl = _short_name(q_rb1["name"])
                 score_delta -= 10
-                if ev_pct < 6.5:
+                if ev_pct < 7.0:
                     downgrade()
-                flags.append(f"Q-Watch: RB1 {rb_lbl} Questionable")
+                if is_early_for_qd:
+                    freeze_lock = True
+                flags.append(f"Q/D Watch: RB1 {rb_lbl}")
 
         if stat_key in NFL_PASS_MARKETS and out_rec:
             who = " + ".join(_short_name(p["name"]) for p in out_rec[:2])
@@ -1205,6 +1262,7 @@ class InjuryVacuumEngine:
             "available": True,
             "score_delta": score_delta,
             "gate": gate,
+            "freeze_lock": freeze_lock,
             "flags": flags,
             "has_fresh_pts_vacuum": False,
             "summary": summary,
