@@ -37,17 +37,6 @@
       "player": "Trey Murphy III",
       "note": "U20.5 P+R @ -105",
       "added_at": "2026-12-23T18:02:52-05:00"
-    },
-    {
-      "date": "2026-12-23",
-      "sport": "nba",
-      "matchup": "TST",
-      "teams": [
-        "TST"
-      ],
-      "player": "Test Player",
-      "note": "U0.5 Test @ -100",
-      "added_at": "2026-12-23T19:54:00-05:00"
     }
   ]
 }
