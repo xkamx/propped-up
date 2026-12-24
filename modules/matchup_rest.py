@@ -1,12 +1,13 @@
 """
 modules/matchup_rest.py
-Module 3 of Scanner V2.5: Pure-JSON Stat-Specific NBA/NHL Matchups, Rest/B2B/Altitude, & NHL Goalie Gate
-- NBA Stat-D (Opp PTS, REB, AST, 3PM, Opp FG%, & Own FG%): computed from ESPN site.api.espn.com
-  completed scoreboard JSON over the trailing 25 days (zero www.espn.com HTML scraping / zero 202 blocks)
+Module 3 of Scanner V2.7: Pure-JSON Stat-Specific NBA/NHL Matchups, Five-Out Long-Reb Guard,
+Rest/B2B/Altitude, Spread Asymmetry, & NHL Goalie Gate
+- NBA Stat-D (Opp PTS, REB, AST, 3PM, Opp FG%, Own FG%, Own 3PA & 3PA Rate): computed from ESPN
+  site.api.espn.com completed scoreboard JSON over the trailing 25 days (zero HTML scraping)
+- Five-Out / High-3PA Long-Rebound Guard: penalizes wing/guard REB Unders vs. top-6 3PA/spacing offenses
 - NHL Shot-D (Shots For/G & Shots Against/G): computed from api-web.nhle.com /v1/standings/now
-  + /v1/club-stats/{TEAM}/now (bypasses api.nhle.com/stats/rest HTTP 400 completely)
-- Unified hyphen-safe & accent-safe normalization
-Zero API keys and zero extra pip dependencies. Persists caches inside SCANNER_CACHE_DIR.
+  + /v1/club-stats/{TEAM}/now
+Zero API keys and zero extra pip dependencies. Persists caches inside SCANNER_CACHE_DIR (default: state).
 """
 
 from __future__ import annotations
@@ -23,10 +24,10 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-CACHE_DIR = Path(os.getenv("SCANNER_CACHE_DIR", "cache"))
+CACHE_DIR = Path(os.getenv("SCANNER_CACHE_DIR", "state"))
 MATCHUP_CACHE_PATH = CACHE_DIR / "matchup_rest_cache.json"
 
-STATS_SCHEMA_VERSION = 4
+STATS_SCHEMA_VERSION = 5
 STANDINGS_TTL_SECONDS = 12 * 3600   # Refresh NBA/NHL team stat ranks every 12h
 SCHEDULE_TTL_SECONDS = 12 * 3600    # Refresh schedule/rest windows every 12h
 GOALIE_TTL_SECONDS = 15 * 60        # Refresh NHL goalie confirmations every 15m
@@ -35,7 +36,7 @@ REQUEST_PAUSE_SECONDS = 0.20
 ET_TZ = ZoneInfo("America/New_York")
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; PropScannerV25/2.5)",
+    "User-Agent": "Mozilla/5.0 (compatible; PropScannerV27/2.7)",
     "Accept": "application/json,text/html;q=0.9,*/*;q=0.8",
 }
 
@@ -135,7 +136,7 @@ def _strip_accents(text: str) -> str:
 
 
 def normalize_name(name: str) -> str:
-    """Unified hyphen-safe normalization identical to scanner.py & Patches 1-3."""
+    """Unified hyphen-safe normalization identical to scanner.py."""
     if not name:
         return ""
     s = _strip_accents(name).lower().replace(".", "").replace("'", "").replace("-", " ")
@@ -172,7 +173,7 @@ def _parse_date(game_date: Optional[str]) -> date:
     return datetime.now(ET_TZ).date()
 
 
-def _parse_float(val: Any, take_first_if_dash: bool = False) -> float:
+def _parse_float(val: Any, take_first_if_dash: bool = False, take_second_if_dash: bool = False) -> float:
     if val is None:
         return 0.0
     if isinstance(val, (int, float)):
@@ -180,8 +181,12 @@ def _parse_float(val: Any, take_first_if_dash: bool = False) -> float:
     s = str(val).replace(",", "").replace("%", "").strip()
     if not s or s in ("--", "-", "N/A"):
         return 0.0
-    if take_first_if_dash and "-" in s and not s.startswith("-"):
-        s = s.split("-", 1)[0].strip()
+    if "-" in s and not s.startswith("-"):
+        parts = s.split("-", 1)
+        if take_second_if_dash:
+            s = parts[1].strip()
+        elif take_first_if_dash:
+            s = parts[0].strip()
     try:
         return float(s)
     except ValueError:
@@ -203,7 +208,7 @@ def _save_json(path: Path, data: Dict[str, Any]) -> None:
 
 
 def _extract_comp_box_stats(comp: Dict[str, Any]) -> Optional[Dict[str, float]]:
-    """Extract team game box stats from an ESPN scoreboard competitor object."""
+    """Extract team game box stats (including 3PA & 3PA rate) from ESPN scoreboard JSON."""
     stats_list = comp.get("statistics") or []
     if not stats_list:
         return None
@@ -223,11 +228,21 @@ def _extract_comp_box_stats(comp: Dict[str, Any]) -> Optional[Dict[str, float]]:
     ast = _parse_float(by_key.get("assists", by_key.get("ast")))
     fg_pct = _parse_float(by_key.get("fieldgoalpct", by_key.get("fg%")))
 
-    raw_3pm = by_key.get(
-        "threepointfieldgoalsmade",
-        by_key.get("3pm", by_key.get("threepointfieldgoalsmade-threepointfieldgoalsattempted", by_key.get("3pt"))),
+    raw_3pt = by_key.get(
+        "threepointfieldgoalsmade-threepointfieldgoalsattempted",
+        by_key.get("3pt"),
     )
+    raw_3pm = by_key.get("threepointfieldgoalsmade", by_key.get("3pm", raw_3pt))
     tpm = _parse_float(raw_3pm, take_first_if_dash=True)
+
+    raw_3pa = by_key.get("threepointfieldgoalsattempted", by_key.get("3pa"))
+    tpa = _parse_float(raw_3pa) if raw_3pa is not None else _parse_float(raw_3pt, take_second_if_dash=True)
+
+    raw_fg = by_key.get("fieldgoalsmade-fieldgoalsattempted", by_key.get("fg"))
+    raw_fga = by_key.get("fieldgoalsattempted", by_key.get("fga"))
+    fga = _parse_float(raw_fga) if raw_fga is not None else _parse_float(raw_fg, take_second_if_dash=True)
+
+    tpa_rate = round((100.0 * tpa / fga), 1) if (tpa > 0.0 and fga > 0.0) else 0.0
 
     # Require at least rebounds + assists to confirm complete box-score data
     if reb <= 0.0 and ast <= 0.0:
@@ -239,11 +254,13 @@ def _extract_comp_box_stats(comp: Dict[str, Any]) -> Optional[Dict[str, float]]:
         "ast": ast,
         "fg_pct": fg_pct,
         "tpm": tpm,
+        "tpa": tpa,
+        "tpa_rate": tpa_rate,
     }
 
 
 class MatchupRestEngine:
-    """Evaluates stat-specific NBA/NHL matchups, rest/altitude, and NHL goalie gates."""
+    """Evaluates stat-specific NBA/NHL matchups, five-out spacing, rest/altitude, & NHL goalie gates."""
 
     def __init__(self, session: Optional[requests.Session] = None) -> None:
         self.session = session or requests.Session()
@@ -346,12 +363,15 @@ class MatchupRestEngine:
         }
 
     # ------------------------------------------------------------------
-    # 2. NBA Stat-Specific Team Defense & Shooting Ranks (Pure JSON, 12h)
+    # 2. NBA Stat-Specific Defense, Shooting, & 3PA/Spacing Ranks (12h)
     # ------------------------------------------------------------------
-    def _aggregate_nba_scoreboard_window(self, days_back: int = 25) -> tuple[int, Dict[str, Dict[str, float]], Dict[str, Dict[str, float]]]:
+    def _aggregate_nba_scoreboard_window(
+        self,
+        days_back: int = 25,
+    ) -> tuple[int, Dict[str, Dict[str, float]], Dict[str, Dict[str, float]]]:
         """
         Pull completed NBA games over the last ~25 days via site.api.espn.com scoreboard JSON
-        and compute exact rolling own & opponent-allowed averages (PTS, REB, AST, 3PM, FG%).
+        and compute exact rolling own & opponent-allowed averages (PTS, REB, AST, 3PM, 3PA, 3PA%, FG%).
         """
         today_et = datetime.now(ET_TZ).date()
         end_d = today_et - timedelta(days=1)
@@ -369,7 +389,6 @@ class MatchupRestEngine:
         if range_data and isinstance(range_data.get("events"), list):
             events = range_data["events"]
 
-        # Fallback to per-day scoreboard fetches if date-range query was capped
         if len(events) < 40:
             events = []
             seen_ids: Set[str] = set()
@@ -384,6 +403,7 @@ class MatchupRestEngine:
                         seen_ids.add(eid)
                         events.append(ev)
 
+        stat_cols = ("pts", "reb", "ast", "fg_pct", "tpm", "tpa", "tpa_rate")
         own_acc: Dict[str, Dict[str, List[float]]] = {}
         opp_acc: Dict[str, Dict[str, List[float]]] = {}
         parsed_games = 0
@@ -405,9 +425,9 @@ class MatchupRestEngine:
 
                 parsed_games += 1
                 for team_a, own_s, opp_s in ((t0, s0, s1), (t1, s1, s0)):
-                    o_bucket = own_acc.setdefault(team_a, {"pts": [], "reb": [], "ast": [], "fg_pct": [], "tpm": []})
-                    d_bucket = opp_acc.setdefault(team_a, {"pts": [], "reb": [], "ast": [], "fg_pct": [], "tpm": []})
-                    for k in ("pts", "reb", "ast", "fg_pct", "tpm"):
+                    o_bucket = own_acc.setdefault(team_a, {k: [] for k in stat_cols})
+                    d_bucket = opp_acc.setdefault(team_a, {k: [] for k in stat_cols})
+                    for k in stat_cols:
                         if own_s[k] > 0:
                             o_bucket[k].append(own_s[k])
                         if opp_s[k] > 0:
@@ -465,7 +485,7 @@ class MatchupRestEngine:
                         _extract_entries(item)
             _extract_entries(standings)
 
-        # 2. Rolling 25-day completed box stats (REB, AST, 3PM, Opp FG%, Own FG%) via Scoreboard JSON
+        # 2. Rolling 25-day completed box stats (REB, AST, 3PM, 3PA, 3PA%, FG%) via Scoreboard JSON
         box_games, own_parsed, opp_parsed = self._aggregate_nba_scoreboard_window(days_back=25)
         print(
             f"[MatchupRest] NBA stats loaded: standings={len(raw_teams)}, "
@@ -490,9 +510,13 @@ class MatchupRestEngine:
                 "total_env": round(ppg + opp_ppg, 1),
                 "opp_fg_pct": op.get("fg_pct", 0.0),
                 "opp_3pm": op.get("tpm", 0.0),
+                "opp_3pa": op.get("tpa", 0.0),
                 "opp_reb": op.get("reb", 0.0),
                 "opp_ast": op.get("ast", 0.0),
                 "team_fg_pct": ow.get("fg_pct", 0.0),
+                "team_3pm": ow.get("tpm", 0.0),
+                "team_3pa": ow.get("tpa", 0.0),
+                "team_3pa_rate": ow.get("tpa_rate", 0.0),
             }
 
         def _assign_ranks(field: str, rank_key: str, reverse: bool = False) -> None:
@@ -510,6 +534,8 @@ class MatchupRestEngine:
         _assign_ranks("opp_ast", "opp_ast_rank", reverse=False)
         _assign_ranks("total_env", "env_rank", reverse=True)
         _assign_ranks("team_fg_pct", "team_fg_rank", reverse=True)
+        _assign_ranks("team_3pa", "team_3pa_rank", reverse=True)
+        _assign_ranks("team_3pa_rate", "team_3pa_rate_rank", reverse=True)
 
         self.cache["nba_ranks"] = {
             "ts": now,
@@ -564,10 +590,6 @@ class MatchupRestEngine:
         return result
 
     def _ensure_nhl_team_stats(self, gdate: date) -> Dict[str, Dict[str, Any]]:
-        """
-        Pull NHL Shots For/G and Shots Against/G using api-web.nhle.com/v1/standings/now
-        + /v1/club-stats/{ABBR}/now (12h cache, avoids api.nhle.com/stats/rest HTTP 400).
-        """
         now = time.time()
         bucket = self.cache.get("nhl_team_stats", {})
         if (
@@ -745,14 +767,26 @@ class MatchupRestEngine:
         ev_pct: float,
         is_home: Optional[bool] = None,
         game_date: Optional[str] = None,
+        player_pos: str = "",
+        spread_val: Optional[float] = None,
+        fav_abbr: str = "",
+        **kwargs: Any,
     ) -> Dict[str, Any]:
         sport_l = (sport or "").lower().strip()
         side_l = (side or "").lower().strip()
         mkt_l = (market or "").lower().strip()
         gdate = _parse_date(game_date)
 
+        if not player_pos:
+            player_pos = str(kwargs.get("pos") or kwargs.get("target_pos") or "")
+        if spread_val is None and "spread" in kwargs:
+            spread_val = kwargs.get("spread")
+
         if sport_l == "nba":
-            return self._eval_nba(team, opponent, mkt_l, side_l, ev_pct, is_home, gdate)
+            return self._eval_nba(
+                team, opponent, mkt_l, side_l, ev_pct, is_home, gdate,
+                player_pos=player_pos, spread_val=spread_val,
+            )
         if sport_l == "nhl":
             return self._eval_nhl(player_name, team, opponent, mkt_l, side_l, gdate)
 
@@ -767,6 +801,8 @@ class MatchupRestEngine:
         ev_pct: float,
         is_home: Optional[bool],
         gdate: date,
+        player_pos: str = "",
+        spread_val: Optional[float] = None,
     ) -> Dict[str, Any]:
         team_abbr = normalize_nba_team(team)
         opp_abbr = normalize_nba_team(opponent)
@@ -824,8 +860,24 @@ class MatchupRestEngine:
                 score_delta -= 4
                 flags.append(f"Opp {opp_abbr} on B2B (tired D)")
 
+        # V2.7 Spread / Game-Script Asymmetry
+        is_tight_game = False
+        if spread_val is not None:
+            sp = abs(float(spread_val))
+            if sp <= 4.5:
+                is_tight_game = True
+                if side_l == "under":
+                    score_delta -= 3
+                    flags.append(f"Tight spread ({sp:g} · full 4Q/OT risk)")
+            elif sp >= 10.0 and side_l == "over":
+                score_delta -= 10
+                if ev_pct < 7.0:
+                    gate = "DOWNGRADE_YELLOW"
+                flags.append(f"⚠️ Blowout spread (-{sp:g} · Q4 bench risk)")
+
         opp = ranks.get(opp_abbr) or {}
         stat_key = NBA_MARKET_TO_STAT.get(mkt_l, "")
+        five_out_risk = False
 
         def _score_rank(rank: Optional[int], label: str, val_txt: str, strong_pts: int = 7) -> None:
             nonlocal score_delta
@@ -896,6 +948,35 @@ class MatchupRestEngine:
                     avg_r = int(round(sum(r_vals) / len(r_vals)))
                     _score_rank(avg_r, stat_key, f"avg #{avg_r} D", strong_pts=6)
 
+            # V2.7 Five-Out / High-3PA Long-Rebound Guardrail (Boston-style spacing)
+            if stat_key in ("REB", "P+R", "R+A", "PRA"):
+                opp_3pa_r = opp.get("team_3pa_rank")
+                opp_3pa_rate_r = opp.get("team_3pa_rate_rank")
+                is_five_out = bool(
+                    (opp_3pa_r and opp_3pa_r <= 6)
+                    or (opp_3pa_rate_r and opp_3pa_rate_r <= 6)
+                )
+                is_pure_center = (player_pos or "").strip().upper() == "C"
+                if is_five_out and not is_pure_center:
+                    r_lbl = (
+                        f"#{opp_3pa_r} 3PA ({opp.get('team_3pa', 0)}/g)"
+                        if opp_3pa_r
+                        else f"#{opp_3pa_rate_r} 3PA% ({opp.get('team_3pa_rate', 0)}%)"
+                    )
+                    if side_l == "under":
+                        five_out_risk = True
+                        if stat_key == "REB":
+                            score_delta -= 8
+                            if ev_pct < 6.0:
+                                gate = "DOWNGRADE_YELLOW"
+                            flags.append(f"⚠️ Five-Out Long-Reb Risk ({opp_abbr} {r_lbl})")
+                        else:
+                            score_delta -= 4
+                            flags.append(f"Five-Out Spacing ({opp_abbr} {r_lbl})")
+                    elif side_l == "over" and stat_key == "REB":
+                        score_delta += 3
+                        flags.append(f"Five-Out Long-Reb Boost ({opp_abbr} {r_lbl})")
+
         rest_label = "B2B" if rest["is_b2b"] else f"{rest['days_rest']}d rest"
         detail = " · ".join(flags) if flags else f"Rest: {rest_label} · Neutral matchup"
         summary = detail if any(k in detail for k in ("B2B", "3-in-4", "Rest:")) else f"Rest: {rest_label} · {detail}"
@@ -906,7 +987,10 @@ class MatchupRestEngine:
             "is_b2b": rest["is_b2b"],
             "is_3in4": rest["is_3in4"],
             "is_altitude_road": is_altitude_road,
+            "is_tight_game": is_tight_game,
+            "five_out_risk": five_out_risk,
             "opp_def_rank": opp.get("def_rank"),
+            "opp_3pa_rank": opp.get("team_3pa_rank"),
             "score_delta": score_delta,
             "gate": gate,
             "flags": flags,
