@@ -4,11 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "Action (add, clear_today, clear_all, list)"
+        description: "Action (add, remove, clear_today, clear_all, list)"
         type: choice
         default: add
         options:
           - add
+          - remove
           - clear_today
           - clear_all
           - list
@@ -41,9 +42,18 @@ on:
         type: string
         required: false
         default: ""
+      force:
+        description: "Override daily cap / same-game correlation check on add"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
+
+concurrency:
+  group: active-card-lock
+  cancel-in-progress: false
 
 jobs:
   update-card:
@@ -57,7 +67,204 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: V2.7 Guardrails & Remove Handler
+        id: v27_guard
+        env:
+          ACTION: ${{ inputs.action }}
+          MATCHUP: ${{ inputs.matchup }}
+          SPORT: ${{ inputs.sport }}
+          PLAYER: ${{ inputs.player }}
+          NOTE: ${{ inputs.note }}
+          GAME_DATE: ${{ inputs.game_date }}
+          FORCE: ${{ inputs.force }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import re
+          import unicodedata
+          import urllib.request
+          from datetime import datetime, timedelta
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+
+          ET = ZoneInfo("America/New_York")
+          CARD_PATH = Path("active_card.json")
+
+          action = os.environ.get("ACTION", "add").strip().lower()
+          matchup = os.environ.get("MATCHUP", "").strip()
+          sport = os.environ.get("SPORT", "nba").strip().lower()
+          player = os.environ.get("PLAYER", "").strip()
+          raw_date = os.environ.get("GAME_DATE", "").strip().lower()
+          force = os.environ.get("FORCE", "false").strip().lower() == "true"
+          ntfy_topic = os.environ.get("NTFY_TOPIC", "").strip()
+
+          def set_handled(val: bool) -> None:
+              out = os.environ.get("GITHUB_OUTPUT")
+              if out:
+                  with open(out, "a", encoding="utf-8") as f:
+                      f.write(f"handled={'true' if val else 'false'}\n")
+
+          def notify(title: str, body: str, priority: int = 3) -> None:
+              if not ntfy_topic:
+                  return
+              payload = json.dumps({
+                  "topic": ntfy_topic,
+                  "title": title,
+                  "message": body,
+                  "priority": priority,
+              }).encode("utf-8")
+              req = urllib.request.Request(
+                  "https://ntfy.sh",
+                  data=payload,
+                  headers={"Content-Type": "application/json"},
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=12):
+                      pass
+              except Exception as exc:
+                  print(f"[ntfy] Warning: {exc}")
+
+          def norm_name(name: str) -> str:
+              s = unicodedata.normalize("NFKD", name or "").encode("ascii", "ignore").decode("ascii")
+              s = re.sub(r"[^a-z0-9\s]", "", s.lower().replace(".", "").replace("'", "").replace("-", " "))
+              toks = [t for t in s.split() if t]
+              while len(toks) > 2 and toks[-1] in {"jr", "sr", "ii", "iii", "iv", "v"}:
+                  toks.pop()
+              return " ".join(toks)
+
+          def parse_teams(m: str) -> set[str]:
+              if not m:
+                  return set()
+              parts = re.split(r"[@/\-\s]+|\bvs\.?\b", m.upper())
+              return {p.strip() for p in parts if p.strip() and len(p.strip()) <= 5}
+
+          def resolve_date(raw: str) -> str:
+              today = datetime.now(ET).date()
+              if not raw or raw == "today":
+                  return today.isoformat()
+              if raw == "tomorrow":
+                  return (today + timedelta(days=1)).isoformat()
+              return raw[:10]
+
+          if not CARD_PATH.exists():
+              card = {"max_bullets_per_day": 3, "enforce_daily_cap": True, "entries": []}
+          else:
+              card = json.loads(CARD_PATH.read_text(encoding="utf-8"))
+          entries = card.setdefault("entries", [])
+          max_b = int(card.get("max_bullets_per_day", 3))
+          enforce_cap = bool(card.get("enforce_daily_cap", True))
+          target_date = resolve_date(raw_date)
+
+          # --- HANDLE REMOVE ---
+          if action == "remove":
+              p_norm = norm_name(player)
+              req_teams = parse_teams(matchup)
+              if not p_norm and not req_teams:
+                  print("Remove requires a player or matchup.")
+                  notify("⚠️ Remove Failed", "Provide a player name or matchup to remove.", priority=3)
+                  set_handled(True)
+                  raise SystemExit(0)
+
+              def matches(entry: dict, require_date: bool) -> bool:
+                  if require_date and str(entry.get("date", ""))[:10] != target_date:
+                      return False
+                  if sport and str(entry.get("sport", "")).lower() != sport:
+                      return False
+                  if p_norm and norm_name(entry.get("player", "")) != p_norm:
+                      return False
+                  if req_teams:
+                      e_teams = {str(t).upper() for t in entry.get("teams", [])} | parse_teams(entry.get("matchup", ""))
+                      if not (e_teams & req_teams):
+                          return False
+                  return True
+
+              kept, removed = [], []
+              for e in entries:
+                  if matches(e, require_date=True):
+                      removed.append(e)
+                  else:
+                      kept.append(e)
+
+              # If date was left blank and nothing matched today, check any date
+              if not removed and not raw_date:
+                  kept, removed = [], []
+                  for e in entries:
+                      if matches(e, require_date=False):
+                          removed.append(e)
+                      else:
+                          kept.append(e)
+
+              if removed:
+                  card["entries"] = kept
+                  CARD_PATH.write_text(json.dumps(card, indent=2) + "\n", encoding="utf-8")
+                  day_cnt = sum(1 for e in kept if str(e.get("date", ""))[:10] == target_date)
+                  lbls = ", ".join(f"{e.get('player') or e.get('matchup')} ({e.get('matchup', '')})" for e in removed)
+                  print(f"Removed {len(removed)} entry(s): {lbls} | {target_date}: {day_cnt}/{max_b}")
+                  notify(
+                      f"🗑️ Removed from Card ({day_cnt}/{max_b})",
+                      f"Deleted: {lbls}\nRemaining for {target_date}: {day_cnt}/{max_b} locked",
+                      priority=3,
+                  )
+              else:
+                  print(f"No matching entry found to remove (player={player!r}, matchup={matchup!r}, date={target_date}).")
+                  notify(
+                      "⚠️ Nothing Removed",
+                      f"No match found for {player or matchup} on {target_date}.",
+                      priority=3,
+                  )
+
+              set_handled(True)
+              raise SystemExit(0)
+
+          # --- SERVER-SIDE GUARDRAILS ON ADD ---
+          if action == "add" and not force:
+              day_entries = [e for e in entries if str(e.get("date", ""))[:10] == target_date]
+              p_norm = norm_name(player)
+              req_teams = parse_teams(matchup)
+
+              # 1. Duplicate player check
+              if p_norm:
+                  for e in day_entries:
+                      if str(e.get("sport", "")).lower() == sport and norm_name(e.get("player", "")) == p_norm:
+                          msg = f"{player} is already locked on {target_date} ({len(day_entries)}/{max_b})."
+                          print(f"BLOCKED [DUPLICATE]: {msg}")
+                          notify("🚫 Lock Blocked · Duplicate", msg, priority=4)
+                          set_handled(True)
+                          raise SystemExit(0)
+
+              # 2. Daily cap check
+              if enforce_cap and len(day_entries) >= max_b:
+                  msg = f"Daily cap reached ({len(day_entries)}/{max_b}) for {target_date}. Use remove or force=true."
+                  print(f"BLOCKED [DAILY_CAP]: {msg}")
+                  notify(f"🚫 Lock Blocked · Cap {len(day_entries)}/{max_b}", msg, priority=4)
+                  set_handled(True)
+                  raise SystemExit(0)
+
+              # 3. Same-game correlation check
+              if req_teams:
+                  for e in day_entries:
+                      if str(e.get("sport", "")).lower() != sport:
+                          continue
+                      e_teams = {str(t).upper() for t in e.get("teams", [])} | parse_teams(e.get("matchup", ""))
+                      overlap = e_teams & req_teams
+                      if overlap:
+                          msg = (
+                              f"{player or matchup} overlaps with existing lock "
+                              f"{e.get('player') or e.get('matchup')} ({e.get('matchup', '')}) on {target_date}."
+                          )
+                          print(f"BLOCKED [CORRELATION]: {msg}")
+                          notify("🚫 Lock Blocked · Same Game", msg, priority=4)
+                          set_handled(True)
+                          raise SystemExit(0)
+
+          set_handled(False)
+          PY
+
       - name: Update active_card.json
+        if: steps.v27_guard.outputs.handled != 'true'
         env:
           ACTION: ${{ inputs.action }}
           MATCHUP: ${{ inputs.matchup }}
@@ -75,5 +282,6 @@ jobs:
           git add active_card.json
           if ! git diff --cached --quiet; then
             git commit -m "Update active_card.json (${{ inputs.action }} ${{ inputs.matchup }})"
+            git pull --rebase origin main
             git push
           fi
