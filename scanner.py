@@ -28,7 +28,7 @@ PROPLINE_API_KEY = os.environ.get("PROPLINE_API_KEY", "").strip()
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
 LOCK_SHORTCUT_URL = os.environ.get("LOCK_SHORTCUT_URL", "").strip().rstrip("/")
 ALERTS_ENABLED = os.environ.get("ALERTS_ENABLED", "true").strip().lower() != "false"
-ACTIVE_BANKROLL = float(os.environ.get("ACTIVE_BANKROLL") or "14.58")
+ACTIVE_BANKROLL = float(os.environ.get("ACTIVE_BANKROLL") or "10.91")
 FORCE_RUN = os.environ.get("FORCE_RUN", "false").strip().lower() == "true"
 TEST_PING = os.environ.get("TEST_PING", "false").strip().lower() == "true"
 WATCHLIST_ENABLED = os.environ.get("WATCHLIST_ENABLED", "true").strip().lower() != "false"
@@ -223,7 +223,10 @@ def normalize_team_key(team_name: str) -> str:
 
 
 def short_player_name(full_name: str) -> str:
-    parts = full_name.strip().split()
+    parts = [p for p in full_name.strip().split() if p]
+    suffixes = {"jr", "sr", "ii", "iii", "iv", "v"}
+    while len(parts) > 2 and parts[-1].rstrip(".").lower() in suffixes:
+        parts.pop()
     if len(parts) < 2:
         return full_name.strip()
     return f"{parts[0][0]}. {parts[-1]}"
@@ -1148,6 +1151,7 @@ def compute_v2_verdict(
             ev_pct=ev_pct,
             is_home=is_home,
             sharp_count=item["sharp_count"],
+            team=p_team,
             spread_val=spread_val,
         )
     except Exception as exc:
