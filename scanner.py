@@ -841,7 +841,7 @@ class PlayerTeamResolver:
 
 
 # ==============================================================================
-# ACTIVE-TICKET WATCHDOG, LOCKED CLV LOGGER, & AUTOMATIC PAPER CLV LAB
+# ACTIVE-TICKET WATCHDOG, LOCKED CLV LOGGER, & AUTOMATIC PAPER CLV LAB (G + Y)
 # ==============================================================================
 def load_watchdog_state() -> dict:
     if not WATCHDOG_STATE_FILE.exists():
@@ -888,18 +888,29 @@ def save_paper_clv_log(paper_log: dict) -> None:
 
 
 def record_paper_green_alerts(items: list[dict], paper_log: dict) -> bool:
-    """Automatically log every green alert on first sighting for hands-free CLV backtesting."""
+    """Automatically log every GREEN and YELLOW alert (incl. muted HOLDs) for hands-free CLV A/B testing."""
     dirty = False
     now_et_str = datetime.now(ET_TZ).strftime("%Y-%m-%d %H:%M:%S ET")
     for it in items:
-        if it.get("tier") != "GREEN":
+        tier = it.get("tier")
+        if tier not in ("GREEN", "YELLOW"):
             continue
         key = it["dedupe_key"]
         if key in paper_log:
-            # If previously logged as WATCHLIST and now LOCKABLE before close, upgrade metadata once
             rec = paper_log[key]
-            if not rec.get("is_lockable") and it.get("is_lockable") and not rec.get("closed"):
-                rec["is_lockable"] = True
+            if rec.get("closed"):
+                continue
+            prev_tier = rec.get("tier", "GREEN")
+            promoted_tier = (prev_tier != "GREEN" and tier == "GREEN")
+            newly_lockable = (not rec.get("is_lockable") and bool(it.get("is_lockable")))
+            if promoted_tier or newly_lockable:
+                rec["tier"] = tier
+                rec["downgraded"] = bool(it.get("downgraded"))
+                rec["mute_push"] = bool(it.get("mute_push"))
+                rec["short_warns"] = list(it.get("short_warns", []))
+                rec["v2_score"] = it["v2_score"]
+                rec["dispersion"] = it.get("dispersion", 0.0)
+                rec["is_lockable"] = bool(it.get("is_lockable"))
                 rec["lock_mode"] = it["lock_mode"]
                 rec["alert_price"] = it["price"]
                 rec["alert_ev_pct"] = it["ev_pct"]
@@ -922,7 +933,12 @@ def record_paper_green_alerts(items: list[dict], paper_log: dict) -> bool:
             "side": it["side"],
             "point": it["point"],
             "book": it["book"],
+            "tier": tier,
+            "downgraded": bool(it.get("downgraded")),
+            "mute_push": bool(it.get("mute_push")),
+            "short_warns": list(it.get("short_warns", [])),
             "v2_score": it["v2_score"],
+            "dispersion": it.get("dispersion", 0.0),
             "is_lockable": bool(it.get("is_lockable")),
             "lock_mode": it.get("lock_mode", "LOCKABLE"),
             "alert_at_et": now_et_str,
@@ -941,9 +957,11 @@ def record_paper_green_alerts(items: list[dict], paper_log: dict) -> bool:
             "beat_close": None,
         }
         dirty = True
+        icon = "🟢" if tier == "GREEN" else "🟡"
+        mute_lbl = " MUTED" if it.get("mute_push") else ""
         print(
-            f"[Paper CLV] Tracked 🟢 {it['player']} {it['side_short']}{it['point']:g} {it['market']} "
-            f"@ {fmt_am(it['price'])} ({it['book']}, +{it['ev_pct']}% EV, {it['lock_mode']})"
+            f"[Paper CLV] Tracked {icon}{mute_lbl} {it['player']} {it['side_short']}{it['point']:g} "
+            f"{it['market']} @ {fmt_am(it['price'])} ({it['book']}, +{it['ev_pct']}% EV, {it['lock_mode']})"
         )
     return dirty
 
@@ -958,7 +976,7 @@ def update_paper_clv_for_event(
     grouped: dict,
     paper_log: dict,
 ) -> bool:
-    """Capture/refresh closing sharp-weighted no-vig fair line inside 25m of tip-off for all paper green alerts."""
+    """Capture/refresh closing sharp-weighted no-vig fair line inside 25m of tip-off for all paper alerts."""
     minutes_to_tip = (commence_dt - now_utc).total_seconds() / 60.0
     if not (0.0 < minutes_to_tip <= CLV_CAPTURE_WINDOW_MIN):
         return False
@@ -1024,56 +1042,55 @@ def update_paper_clv_for_event(
         rec["clv_edge_pct"] = clv_edge_pct
         rec["beat_close"] = beat_close
         dirty = True
+        icon = "🟢" if rec.get("tier", "GREEN") == "GREEN" else "🟡"
         print(
-            f"[Paper CLV Close] {rec['player']} {side[0].upper()}{target_pt:g} {rec.get('market_label', target_mkey)} "
-            f"@ {fmt_am(int(alert_price))} -> Close Fair {rec['closing_fair_side_am']} "
-            f"({clv_edge_pct:+.2f}% CLV, {minutes_to_tip:.1f}m pre-tip)"
+            f"[Paper CLV Close] {icon} {rec['player']} {side[0].upper()}{target_pt:g} "
+            f"{rec.get('market_label', target_mkey)} @ {fmt_am(int(alert_price))} -> "
+            f"Close Fair {rec['closing_fair_side_am']} ({clv_edge_pct:+.2f}% CLV, {minutes_to_tip:.1f}m pre-tip)"
         )
 
     return dirty
 
 
 def summarize_paper_clv(paper_log: dict) -> str:
-    open_n = closed_n = beats = 0
-    over_n = over_b = under_n = under_b = 0
-    edges: list[float] = []
-    by_sport: dict[str, list[bool]] = {}
-
-    for rec in paper_log.values():
-        if not isinstance(rec, dict):
-            continue
-        if not rec.get("closed") or rec.get("beat_close") is None:
-            open_n += 1
-            continue
-        closed_n += 1
-        b = bool(rec["beat_close"])
-        if b:
-            beats += 1
-        if rec.get("clv_edge_pct") is not None:
-            edges.append(float(rec["clv_edge_pct"]))
-        side = rec.get("side")
-        if side == "over":
-            over_n += 1
+    def _bucket_stats(target_tier: str) -> str:
+        open_n = closed_n = beats = 0
+        over_n = over_b = under_n = under_b = 0
+        edges: list[float] = []
+        for rec in paper_log.values():
+            if not isinstance(rec, dict):
+                continue
+            rec_tier = rec.get("tier", "GREEN")
+            if rec_tier != target_tier:
+                continue
+            if not rec.get("closed") or rec.get("beat_close") is None:
+                open_n += 1
+                continue
+            closed_n += 1
+            b = bool(rec["beat_close"])
             if b:
-                over_b += 1
-        elif side == "under":
-            under_n += 1
-            if b:
-                under_b += 1
-        sp = str(rec.get("sport") or "").upper()
-        if sp:
-            by_sport.setdefault(sp, []).append(b)
+                beats += 1
+            if rec.get("clv_edge_pct") is not None:
+                edges.append(float(rec["clv_edge_pct"]))
+            if rec.get("side") == "over":
+                over_n += 1
+                if b:
+                    over_b += 1
+            elif rec.get("side") == "under":
+                under_n += 1
+                if b:
+                    under_b += 1
 
-    if closed_n == 0:
-        return f"Paper CLV (🟢): 0 closed ({open_n} open)"
+        icon = "🟢" if target_tier == "GREEN" else "🟡"
+        if closed_n == 0:
+            return f"{icon} 0c/{open_n}o"
+        beat_pct = int(round(100.0 * beats / closed_n))
+        avg_edge = sum(edges) / len(edges) if edges else 0.0
+        o_txt = f"O{int(round(100.0 * over_b / over_n))}" if over_n else "O-"
+        u_txt = f"U{int(round(100.0 * under_b / under_n))}" if under_n else "U-"
+        return f"{icon} {beat_pct}% ({avg_edge:+.1f}%, {closed_n}c/{open_n}o {o_txt}/{u_txt})"
 
-    beat_pct = int(round(100.0 * beats / closed_n))
-    avg_edge = sum(edges) / len(edges) if edges else 0.0
-    o_txt = f"O {int(round(100.0 * over_b / over_n))}% ({over_b}/{over_n})" if over_n else "O n/a"
-    u_txt = f"U {int(round(100.0 * under_b / under_n))}% ({under_b}/{under_n})" if under_n else "U n/a"
-    sp_bits = [f"{sp} {sum(vals)}/{len(vals)}" for sp, vals in sorted(by_sport.items())]
-    sp_txt = f" · {' '.join(sp_bits)}" if sp_bits else ""
-    return f"Paper CLV ({closed_n}c/{open_n}o): {beat_pct}% ({avg_edge:+.1f}%) · {o_txt} · {u_txt}{sp_txt}"
+    return f"Paper CLV: {_bucket_stats('GREEN')} | {_bucket_stats('YELLOW')}"
 
 
 def _infer_market_from_note(note: str) -> str | None:
@@ -1677,7 +1694,7 @@ def compute_v2_verdict(
     if not is_lockable:
         priority = min(priority, 3)
 
-    # V2.9 Mute weak downgraded HOLDs on phone (still written to state/last_scan.txt)
+    # V2.9 Mute weak downgraded HOLDs on phone (still tracked in Paper CLV & state/last_scan.txt)
     mute_push = bool(
         downgraded
         and v2_score < MIN_HOLD_SCORE_NOTIFY
@@ -2319,7 +2336,7 @@ def main() -> None:
                 body=(
                     f"Roll ${ACTIVE_BANKROLL:.2f} · Stake ${stake:.2f} · UI Opt-A\n"
                     f"Card ({today_iso}): {len(card_entries)}/{max_b}{card_list_str}\n"
-                    f"V2.9: XBook · AntiDrift · Hold>=68 · NFL 81m · Lock {lock_btn_status}\n"
+                    f"V2.9: XBook · AntiDrift · Hold>=68 · G+Y CLV · Lock {lock_btn_status}\n"
                     f"{clv_summary}\n"
                     f"{paper_summary}\n"
                     f"Feeds: nflverse {len(nv_players)}p · NBA FTr {len(nba_stats)}\n"
@@ -2369,7 +2386,7 @@ def main() -> None:
             except Exception as exc:
                 print(f"[{sport_key}] Error: {exc}")
 
-        # Auto-log all verified GREEN alerts for hands-free Paper CLV tracking
+        # Auto-log all verified GREEN and YELLOW alerts (incl. muted HOLDs) for Paper CLV A/B tracking
         if record_paper_green_alerts(candidates, paper_clv_log):
             paper_dirty = True
 
