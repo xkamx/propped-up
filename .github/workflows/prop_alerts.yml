@@ -78,13 +78,22 @@ jobs:
 
       - name: Commit CLV logs when updated
         run: |
-          if [ -f state/paper_clv_log.json ] || [ -f state/clv_log.json ]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add -f state/paper_clv_log.json state/clv_log.json 2>/dev/null || true
-            if ! git diff --cached --quiet; then
-              git commit -m "chore: update CLV logs [skip ci]"
-              git pull --rebase --autostash origin "${{ github.ref_name }}"
-              git push origin "HEAD:${{ github.ref_name }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for f in state/paper_clv_log.json state/clv_log.json; do
+            if [ -f "$f" ]; then
+              git add -f "$f"
             fi
+          done
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update CLV logs [skip ci]"
+            for attempt in 1 2 3; do
+              git pull --rebase --autostash origin "${{ github.ref_name }}"
+              if git push origin "HEAD:${{ github.ref_name }}"; then
+                exit 0
+              fi
+              echo "Push conflict on attempt $attempt, retrying..."
+              sleep 3
+            done
+            exit 1
           fi
