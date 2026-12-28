@@ -1,0 +1,74 @@
+name: Paper CLV Report
+
+on:
+  schedule:
+    # Sunday 11:30 PM EST (Monday 04:30 UTC; 12:30 AM EDT in summer) — weekly 7-day digest
+    - cron: "30 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "Lookback window in days (0 = all time, 7 = last week)"
+        type: string
+        required: false
+        default: "0"
+      sport:
+        description: "Filter by sport"
+        type: choice
+        default: all
+        options:
+          - all
+          - nba
+          - nfl
+          - nhl
+      tier:
+        description: "Filter by alert tier"
+        type: choice
+        default: all
+        options:
+          - all
+          - GREEN
+          - YELLOW
+      send_ntfy:
+        description: "Also push compact summary to ntfy"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Generate Paper CLV Report
+        env:
+          SCANNER_CACHE_DIR: state
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          EVENT_NAME: ${{ github.event_name }}
+          DAYS: ${{ inputs.days || '0' }}
+          SPORT: ${{ inputs.sport || 'all' }}
+          TIER: ${{ inputs.tier || 'all' }}
+          SEND_NTFY: ${{ inputs.send_ntfy || 'false' }}
+        run: |
+          if [ "${EVENT_NAME}" = "schedule" ]; then
+            DAYS="7"
+            SPORT="all"
+            TIER="all"
+            SEND_NTFY="true"
+          fi
+
+          ARGS=(--days "${DAYS}" --sport "${SPORT}" --tier "${TIER}")
+          if [ "${SEND_NTFY}" = "true" ]; then
+            ARGS+=(--send-ntfy)
+          fi
+
+          python report_clv.py "${ARGS[@]}"
