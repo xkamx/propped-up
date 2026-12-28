@@ -1,12 +1,12 @@
 """
 modules/gamelogs.py
-Module 1 of Scanner V2.8: Deep Opportunity & Floor Engine (NBA, NFL, NHL)
-- NFL: Live nflverse stats_player + snap_counts CSV integration (with ESPN gamelog fallback),
-  L2 + L5 target/reception/carry tracking, Target Share, aDOT, WOPR, Snap % L2-vs-L5 shift,
-  and Distribution Skew (max >= 2 * med) outlier trap detector
-- NBA: Zero-extra-API Shot-Volume Shift (L3 vs L10 FGA+0.44*FTA), Shooting Regression Traps
-  (L3 vs L10 TS%), Distribution Skew, Post-Trade team hygiene, & Low-Integer Under cushion
-- NHL: PP1 TOI boost & L3 vs L10 TOI-Shift gate from existing NHL API gamelogs
+Module 1 of Scanner V2.9: Deep Opportunity & Floor Engine (NBA, NFL, NHL)
+- V2.9 Fixes & Tuning:
+  * First-name nickname/alias resolver + unambiguous (last_name, team) fallback (fixes Nicolas/Nic Claxton)
+  * Tightened NFL Receptions Over target floor (1.30x line), <=2.5 low-snap/vol gate,
+    L2 target-surge warning on short-aDOT Rec Unders, & sharper aDOT asymmetry
+  * Tightened NBA Under weights: severe adverse-median penalty (-8), lowered TS% role-player
+    volume floor (30 L10 / 12 L3 TSA), +18% Under shot-volume trigger, & <=2.5 thin-hook cushion
 Zero API keys and zero extra pip dependencies. Persists caches inside SCANNER_CACHE_DIR (default: state).
 """
 
@@ -32,7 +32,7 @@ GAMELOGS_CACHE_PATH = CACHE_DIR / "gamelogs_cache.json"
 ID_MAP_CACHE_PATH = CACHE_DIR / "player_id_map_cache.json"
 NFLVERSE_CACHE_PATH = CACHE_DIR / "nflverse_cache.json"
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 LOG_TTL_SECONDS = 6 * 3600
 ID_MAP_TTL_SECONDS = 24 * 3600
 NFLVERSE_TTL_SECONDS = 6 * 3600
@@ -49,9 +49,56 @@ NFLVERSE_SNAPS_URL = (
 )
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; PropScannerV28/2.8)",
+    "User-Agent": "Mozilla/5.0 (compatible; PropScannerV29/2.9)",
     "Accept": "application/json,text/csv;q=0.9,*/*;q=0.8",
 }
+
+# Bidirectional first-name nickname/canonical aliases across PropLine, ESPN, nflverse, & NHL
+FIRST_NAME_ALIAS_GROUPS: Tuple[Tuple[str, ...], ...] = (
+    ("nicolas", "nic", "nicholas", "nick"),
+    ("cameron", "cam"),
+    ("herbert", "herb"),
+    ("alexandre", "alexander", "alex"),
+    ("robert", "rob", "bobby"),
+    ("mohamed", "mohammed", "mo"),
+    ("christopher", "chris"),
+    ("kenneth", "kenny", "ken"),
+    ("timothy", "tim"),
+    ("michael", "mike"),
+    ("william", "will", "billy"),
+    ("anthony", "tony"),
+    ("benjamin", "ben"),
+    ("daniel", "dan", "danny"),
+    ("joshua", "josh"),
+    ("matthew", "matt"),
+    ("nathan", "nate"),
+    ("patrick", "pat"),
+    ("samuel", "sam"),
+    ("thomas", "tom", "tommy"),
+    ("zachary", "zach", "zack"),
+    ("jonathan", "jon", "johnny"),
+    ("gabriel", "gabe"),
+    ("gregory", "greg"),
+    ("joseph", "joe", "joey"),
+    ("marquis", "marquise"),
+    ("kenyon", "kj"),
+    ("pj", "p j"),
+    ("cj", "c j"),
+    ("rj", "r j"),
+    ("tj", "t j"),
+    ("aj", "a j"),
+    ("jj", "j j"),
+    ("dj", "d j"),
+    ("og", "o g"),
+    ("jt", "j t"),
+    ("kj", "k j"),
+    ("gg", "g g"),
+)
+
+_FIRST_NAME_MAP: Dict[str, List[str]] = {}
+for _grp in FIRST_NAME_ALIAS_GROUPS:
+    for _tok in _grp:
+        _FIRST_NAME_MAP[_tok] = [t for t in _grp if t != _tok]
 
 NBA_MARKETS: Dict[str, str] = {
     "points": "PTS", "pts": "PTS", "player_points": "PTS",
@@ -80,7 +127,7 @@ NFL_MARKETS: Dict[str, str] = {
 TEAM_ABBR_FIXES: Dict[str, Dict[str, str]] = {
     "nba": {
         "GS": "GSW", "NO": "NOP", "NY": "NYK", "SA": "SAS",
-        "WSH": "WAS", "BRK": "BKN", "CHO": "CHA",
+        "WSH": "WAS", "BRK": "BKN", "CHO": "CHA", "UTAH": "UTA",
     },
     "nfl": {
         "GNB": "GB", "KAN": "KC", "LVR": "LV", "NWE": "NE",
@@ -105,6 +152,31 @@ def normalize_name(name: str) -> str:
     while len(tokens) > 2 and tokens[-1] in suffixes:
         tokens.pop()
     return " ".join(tokens)
+
+
+def name_variants(name: str) -> List[str]:
+    """Return normalized name plus canonical nickname/initial variants."""
+    base = normalize_name(name)
+    if not base:
+        return []
+    out: List[str] = [base]
+    tokens = base.split()
+    if len(tokens) >= 2:
+        first, rest = tokens[0], " ".join(tokens[1:])
+        for alt in _FIRST_NAME_MAP.get(first, []):
+            cand = f"{alt} {rest}"
+            if cand not in out:
+                out.append(cand)
+        # Handle two-letter initial split (e.g., "p j washington" <-> "pj washington")
+        if len(tokens) >= 3 and len(tokens[0]) == 1 and len(tokens[1]) == 1:
+            joined = f"{tokens[0]}{tokens[1]} {' '.join(tokens[2:])}"
+            if joined not in out:
+                out.append(joined)
+        elif len(first) == 2 and first.isalpha():
+            split_init = f"{first[0]} {first[1]} {rest}"
+            if split_init not in out:
+                out.append(split_init)
+    return out
 
 
 def _normalize_team_abbr(raw: Any, sport: str) -> str:
@@ -202,12 +274,18 @@ class GameLogEngine:
         raw_ids = _load_json(ID_MAP_CACHE_PATH)
         if raw_ids.get("schema_v") != SCHEMA_VERSION:
             self.id_cache: Dict[str, Any] = {
-                "schema_v": SCHEMA_VERSION, "nba": {}, "nfl": {}, "nhl": {}, "ts": {},
+                "schema_v": SCHEMA_VERSION,
+                "nba": {},
+                "nfl": {},
+                "nhl": {},
+                "nba_last_team": {},
+                "nfl_last_team": {},
+                "ts": {},
             }
             self._dirty_ids = True
         else:
             self.id_cache = raw_ids
-            for k in ("nba", "nfl", "nhl", "ts"):
+            for k in ("nba", "nfl", "nhl", "nba_last_team", "nfl_last_team", "ts"):
                 self.id_cache.setdefault(k, {})
             self._dirty_ids = False
 
@@ -326,7 +404,6 @@ class GameLogEngine:
             rush_yds = _parse_float(row.get("rushing_yards"))
             pass_yds = _parse_float(row.get("passing_yards"))
 
-            # Keep only offensive players with meaningful skill/QB activity
             if tgt <= 0 and rec <= 0 and rush_att <= 0 and pass_yds <= 0:
                 continue
 
@@ -334,7 +411,12 @@ class GameLogEngine:
             tgt_sh = _to_pct(_parse_float(row.get("target_share")))
             ay_sh = _to_pct(_parse_float(row.get("air_yards_share")))
             wopr = round(_parse_float(row.get("wopr")), 2)
-            snap_pct = snaps_map.get((p_norm, wk), 0.0)
+
+            snap_pct = 0.0
+            for v_name in name_variants(full_name):
+                if (v_name, wk) in snaps_map:
+                    snap_pct = snaps_map[(v_name, wk)]
+                    break
 
             entry = {
                 "week": wk,
@@ -374,17 +456,29 @@ class GameLogEngine:
         return cached_players
 
     # ------------------------------------------------------------------
-    # PLAYER ID RESOLVERS (ESPN NBA/NFL & NHL)
+    # PLAYER ID RESOLVERS (ESPN NBA/NFL & NHL) WITH ALIAS + TEAM FALLBACK
     # ------------------------------------------------------------------
-    def _ensure_espn_nba_ids(self) -> Dict[str, str]:
+    def _extract_athlete_team(self, ath: Dict[str, Any], sport: str) -> str:
+        raw = ath.get("teamShortName") or ""
+        if not raw and isinstance(ath.get("teams"), list) and ath["teams"]:
+            last_t = ath["teams"][-1]
+            if isinstance(last_t, dict):
+                raw = last_t.get("abbreviation") or last_t.get("shortDisplayName") or ""
+        if not raw and isinstance(ath.get("team"), dict):
+            raw = ath["team"].get("abbreviation") or ath["team"].get("shortDisplayName") or ""
+        return _normalize_team_abbr(raw, sport)
+
+    def _ensure_espn_nba_ids(self) -> Tuple[Dict[str, str], Dict[str, List[str]]]:
         now = time.time()
         ts = float(self.id_cache.get("ts", {}).get("nba", 0))
         existing = self.id_cache.get("nba", {})
-        if existing and len(existing) >= 200 and (now - ts < ID_MAP_TTL_SECONDS):
-            return existing
+        existing_lt = self.id_cache.get("nba_last_team", {})
+        if existing and len(existing) >= 200 and existing_lt and (now - ts < ID_MAP_TTL_SECONDS):
+            return existing, existing_lt
 
         url = "https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/statistics/byathlete"
         found: Dict[str, str] = dict(existing)
+        by_lt: Dict[str, List[str]] = {}
         for page in range(1, 7):
             data = self._get_json(
                 url,
@@ -403,27 +497,39 @@ class GameLogEngine:
                 ath = entry.get("athlete") or {}
                 pid = str(ath.get("id") or "").strip()
                 name = ath.get("displayName") or ""
-                if pid and name:
-                    found[normalize_name(name)] = pid
+                if not pid or not name:
+                    continue
+                p_norm = normalize_name(name)
+                found[p_norm] = pid
+                t_abbr = self._extract_athlete_team(ath, "nba")
+                toks = p_norm.split()
+                if t_abbr and toks:
+                    lt_key = f"{toks[-1]}|{t_abbr}"
+                    lst = by_lt.setdefault(lt_key, [])
+                    if pid not in lst:
+                        lst.append(pid)
             pag = data.get("pagination") or {}
             if page >= int(pag.get("pages", page)):
                 break
 
         if found:
             self.id_cache["nba"] = found
+            self.id_cache["nba_last_team"] = by_lt
             self.id_cache.setdefault("ts", {})["nba"] = now
             self._dirty_ids = True
-        return found
+        return found, by_lt
 
-    def _ensure_espn_nfl_ids(self) -> Dict[str, str]:
+    def _ensure_espn_nfl_ids(self) -> Tuple[Dict[str, str], Dict[str, List[str]]]:
         now = time.time()
         ts = float(self.id_cache.get("ts", {}).get("nfl", 0))
         existing = self.id_cache.get("nfl", {})
-        if existing and len(existing) >= 150 and (now - ts < ID_MAP_TTL_SECONDS):
-            return existing
+        existing_lt = self.id_cache.get("nfl_last_team", {})
+        if existing and len(existing) >= 150 and existing_lt and (now - ts < ID_MAP_TTL_SECONDS):
+            return existing, existing_lt
 
         url = "https://site.web.api.espn.com/apis/common/v3/sports/football/nfl/statistics/byathlete"
         found: Dict[str, str] = dict(existing)
+        by_lt: Dict[str, List[str]] = {}
         for cat_slug, max_pages in (("offense:receiving", 3), ("offense:rushing", 2), ("offense:passing", 1)):
             for page in range(1, max_pages + 1):
                 data = self._get_json(
@@ -443,46 +549,86 @@ class GameLogEngine:
                     ath = entry.get("athlete") or {}
                     pid = str(ath.get("id") or "").strip()
                     name = ath.get("displayName") or ""
-                    if pid and name:
-                        found[normalize_name(name)] = pid
+                    if not pid or not name:
+                        continue
+                    p_norm = normalize_name(name)
+                    found[p_norm] = pid
+                    t_abbr = self._extract_athlete_team(ath, "nfl")
+                    toks = p_norm.split()
+                    if t_abbr and toks:
+                        lt_key = f"{toks[-1]}|{t_abbr}"
+                        lst = by_lt.setdefault(lt_key, [])
+                        if pid not in lst:
+                            lst.append(pid)
                 pag = data.get("pagination") or {}
                 if page >= int(pag.get("pages", page)):
                     break
 
         if found:
             self.id_cache["nfl"] = found
+            self.id_cache["nfl_last_team"] = by_lt
             self.id_cache.setdefault("ts", {})["nfl"] = now
             self._dirty_ids = True
-        return found
+        return found, by_lt
 
     def _search_espn_player_id(self, league: str, player_name: str) -> Optional[str]:
-        data = self._get_json(
-            "https://site.web.api.espn.com/apis/common/v3/search",
-            params={"query": player_name, "limit": "5", "type": "player"},
-        )
-        if not isinstance(data, dict):
-            return None
-        target_norm = normalize_name(player_name)
-        best_id = None
-        for item in data.get("items") or []:
-            item_league = str(item.get("league") or "").lower()
-            if league not in item_league:
-                continue
-            pid = str(item.get("id") or "").strip()
-            disp = item.get("displayName") or ""
-            if pid and normalize_name(disp) == target_norm:
-                return pid
-            if pid and best_id is None:
-                best_id = pid
-        return best_id
+        variants = set(name_variants(player_name))
+        queries = [player_name]
+        for v in name_variants(player_name)[1:3]:
+            queries.append(v)
 
-    def _resolve_espn_id(self, sport: str, player_name: str) -> Optional[str]:
-        p_norm = normalize_name(player_name)
-        if not p_norm:
+        for q in queries:
+            data = self._get_json(
+                "https://site.web.api.espn.com/apis/common/v3/search",
+                params={"query": q, "limit": "5", "type": "player"},
+            )
+            if not isinstance(data, dict):
+                continue
+            best_id = None
+            for item in data.get("items") or []:
+                item_league = str(item.get("league") or "").lower()
+                if league not in item_league:
+                    continue
+                pid = str(item.get("id") or "").strip()
+                disp = item.get("displayName") or ""
+                if pid and normalize_name(disp) in variants:
+                    return pid
+                if pid and best_id is None:
+                    best_id = pid
+            if best_id:
+                return best_id
+        return None
+
+    def _resolve_espn_id(self, sport: str, player_name: str, team: Optional[str] = None) -> Optional[str]:
+        variants = name_variants(player_name)
+        if not variants:
             return None
-        directory = self._ensure_espn_nba_ids() if sport == "nba" else self._ensure_espn_nfl_ids()
-        if p_norm in directory:
-            return directory[p_norm]
+        p_norm = variants[0]
+        directory, by_lt = (
+            self._ensure_espn_nba_ids() if sport == "nba" else self._ensure_espn_nfl_ids()
+        )
+
+        # 1. Exact & nickname/alias variants
+        for v in variants:
+            if v in directory:
+                if v != p_norm:
+                    self.id_cache.setdefault(sport, {})[p_norm] = directory[v]
+                    self._dirty_ids = True
+                return directory[v]
+
+        # 2. Unambiguous (last_name, team_abbr) fallback (e.g., Nicolas Claxton -> Claxton|CHI)
+        t_abbr = _normalize_team_abbr(team, sport) if team else ""
+        toks = p_norm.split()
+        if t_abbr and toks:
+            lt_matches = by_lt.get(f"{toks[-1]}|{t_abbr}", [])
+            if len(lt_matches) == 1:
+                pid = lt_matches[0]
+                self.id_cache.setdefault(sport, {})[p_norm] = pid
+                self._dirty_ids = True
+                print(f"[GameLogs] Alias/team resolved {player_name} ({t_abbr}) -> ESPN ID {pid}")
+                return pid
+
+        # 3. ESPN search fallback (tries original + alias variants)
         pid = self._search_espn_player_id(sport, player_name)
         if pid:
             self.id_cache.setdefault(sport, {})[p_norm] = pid
@@ -491,12 +637,14 @@ class GameLogEngine:
         return None
 
     def _resolve_nhl_id(self, player_name: str) -> Optional[str]:
-        p_norm = normalize_name(player_name)
-        if not p_norm:
+        variants = name_variants(player_name)
+        if not variants:
             return None
+        p_norm = variants[0]
         nhl_map = self.id_cache.setdefault("nhl", {})
-        if p_norm in nhl_map:
-            return nhl_map[p_norm]
+        for v in variants:
+            if v in nhl_map:
+                return nhl_map[v]
 
         data = self._get_json(
             "https://search.d3.nhle.com/api/v1/search/athlete",
@@ -506,12 +654,13 @@ class GameLogEngine:
             return None
 
         best_id = None
+        var_set = set(variants)
         for item in data:
             pid = str(item.get("playerId") or "").strip()
             disp = item.get("name") or ""
             if not pid:
                 continue
-            if normalize_name(disp) == p_norm:
+            if normalize_name(disp) in var_set:
                 best_id = pid
                 break
             if best_id is None:
@@ -562,7 +711,7 @@ class GameLogEngine:
         rows.sort(key=lambda x: x[0], reverse=True)
         return [(gdate, is_home, g_team, stats) for gdate, _, is_home, g_team, stats in rows]
 
-    def _fetch_nba_logs(self, player_name: str) -> List[Dict[str, Any]]:
+    def _fetch_nba_logs(self, player_name: str, team: Optional[str] = None) -> List[Dict[str, Any]]:
         p_norm = normalize_name(player_name)
         cache_key = f"nba:{p_norm}"
         now = time.time()
@@ -570,7 +719,7 @@ class GameLogEngine:
         if cached and (now - cached.get("ts", 0) < LOG_TTL_SECONDS):
             return cached.get("games", [])
 
-        pid = self._resolve_espn_id("nba", player_name)
+        pid = self._resolve_espn_id("nba", player_name, team=team)
         if not pid:
             return cached.get("games", []) if cached else []
 
@@ -634,7 +783,7 @@ class GameLogEngine:
             self._dirty_logs = True
         return games
 
-    def _fetch_espn_nfl_logs(self, player_name: str) -> List[Dict[str, Any]]:
+    def _fetch_espn_nfl_logs(self, player_name: str, team: Optional[str] = None) -> List[Dict[str, Any]]:
         p_norm = normalize_name(player_name)
         cache_key = f"nfl:{p_norm}"
         now = time.time()
@@ -642,7 +791,7 @@ class GameLogEngine:
         if cached and (now - cached.get("ts", 0) < LOG_TTL_SECONDS):
             return cached.get("games", [])
 
-        pid = self._resolve_espn_id("nfl", player_name)
+        pid = self._resolve_espn_id("nfl", player_name, team=team)
         if not pid:
             return cached.get("games", []) if cached else []
 
@@ -684,12 +833,25 @@ class GameLogEngine:
             self._dirty_logs = True
         return games
 
-    def _fetch_nfl_logs(self, player_name: str) -> List[Dict[str, Any]]:
-        p_norm = normalize_name(player_name)
+    def _fetch_nfl_logs(self, player_name: str, team: Optional[str] = None) -> List[Dict[str, Any]]:
         nv_map = self._ensure_nflverse_data()
-        if p_norm in nv_map and nv_map[p_norm]:
-            return nv_map[p_norm]
-        return self._fetch_espn_nfl_logs(player_name)
+        for v in name_variants(player_name):
+            if v in nv_map and nv_map[v]:
+                return nv_map[v]
+
+        # Unambiguous (last_name, team_abbr) fallback against nflverse
+        t_abbr = _normalize_team_abbr(team, "nfl") if team else ""
+        toks = normalize_name(player_name).split()
+        if t_abbr and toks:
+            last_tok = toks[-1]
+            matches = [
+                glist for k, glist in nv_map.items()
+                if glist and k.split()[-1] == last_tok and glist[0].get("team") == t_abbr
+            ]
+            if len(matches) == 1:
+                return matches[0]
+
+        return self._fetch_espn_nfl_logs(player_name, team=team)
 
     def _fetch_nhl_logs(self, player_name: str, stat_key: str) -> List[Dict[str, Any]]:
         p_norm = normalize_name(player_name)
@@ -742,7 +904,7 @@ class GameLogEngine:
         return games
 
     # ------------------------------------------------------------------
-    # MAIN FLOOR, OPPORTUNITY, SKEW, & REGRESSION EVALUATOR
+    # MAIN FLOOR, OPPORTUNITY, SKEW, & REGRESSION EVALUATOR (V2.9 WEIGHTS)
     # ------------------------------------------------------------------
     def evaluate_floor(
         self,
@@ -769,13 +931,13 @@ class GameLogEngine:
 
         if sport_l == "nba":
             stat_key = NBA_MARKETS.get(mkt_l)
-            games = self._fetch_nba_logs(player_name) if stat_key else []
+            games = self._fetch_nba_logs(player_name, team=team) if stat_key else []
         elif sport_l == "nhl":
             stat_key = NHL_MARKETS.get(mkt_l)
             games = self._fetch_nhl_logs(player_name, stat_key) if stat_key else []
         elif sport_l == "nfl":
             stat_key = NFL_MARKETS.get(mkt_l)
-            games = self._fetch_nfl_logs(player_name) if stat_key else []
+            games = self._fetch_nfl_logs(player_name, team=team) if stat_key else []
         else:
             return self._empty_result()
 
@@ -830,7 +992,6 @@ class GameLogEngine:
         l10_pct = int(round(100.0 * l10_hits / n10))
         l5_pct = int(round(100.0 * l5_hits / n5))
 
-        # Use L5 median/avg for NFL (shorter season) and L10 for NBA/NHL
         primary_vals = l5_vals if sport_l == "nfl" else l10_vals
         med = round(statistics.median(primary_vals), 1)
         avg = round(sum(primary_vals) / len(primary_vals), 1)
@@ -870,13 +1031,19 @@ class GameLogEngine:
         elif ref_pct < 40:
             score_delta -= 14
             if ev_pct < 6.5:
-                downgrade(f"Weak floor ({ref_pct}% · needs 6.5%+ EV)", f"Weak {l5_hits}/{n5}" if sport_l == "nfl" else f"Weak {l10_hits}/{n10}")
+                downgrade(
+                    f"Weak floor ({ref_pct}% · needs 6.5%+ EV)",
+                    f"Weak {l5_hits}/{n5}" if sport_l == "nfl" else f"Weak {l10_hits}/{n10}",
+                )
         elif l10_pct < 50 and l5_pct <= 40:
             score_delta -= 6
 
+        # V2.9 Median Cushion / Adverse-Median Penalty (tiered for severe mismatches)
         margin = round((med - line) if side_l == "over" else (line - med), 2)
         if margin >= 1.5 or (line >= 10.0 and margin >= line * 0.12):
             score_delta += 3
+        elif margin <= -2.5 or (line >= 10.0 and margin <= -line * 0.15):
+            score_delta -= 8
         elif margin <= -1.5 or (line >= 10.0 and margin <= -line * 0.12):
             score_delta -= 4
 
@@ -899,10 +1066,15 @@ class GameLogEngine:
         l10_mpg = l3_mpg = min_diff = 0.0
 
         # ==============================================================
-        # NFL V2.8: L2 + L5 OPPORTUNITY, SKEW, TARGET SHARE, aDOT, SNAPS
+        # NFL V2.9: L2 + L5 OPPORTUNITY, SKEW, TARGET SHARE, aDOT, SNAPS
         # ==============================================================
         if sport_l == "nfl":
             l2_str = ""
+            snaps_l5 = [float(g["snap_pct"]) for g in l5_games if g.get("snap_pct", 0) > 0]
+            snaps_l2 = [float(g["snap_pct"]) for g in l2_games if g.get("snap_pct", 0) > 0]
+            s5 = round(sum(snaps_l5) / len(snaps_l5), 1) if snaps_l5 else 0.0
+            s2 = round(sum(snaps_l2) / len(snaps_l2), 1) if snaps_l2 else 0.0
+
             if stat_key in ("REC", "REC_YDS"):
                 l5_tgts = [float(g.get("REC_TGT", 0.0)) for g in l5_games]
                 l2_tgts = [float(g.get("REC_TGT", 0.0)) for g in l2_games]
@@ -917,6 +1089,10 @@ class GameLogEngine:
                 l2_tgt_avg = round(sum(l2_tgts) / len(l2_tgts), 1) if l2_tgts else 0.0
                 l2_rec_avg = round(sum(l2_recs) / len(l2_recs), 1) if l2_recs else 0.0
                 l2_yd_avg = round(sum(l2_yds) / len(l2_yds), 0) if l2_yds else 0.0
+
+                tot_air = sum(float(g.get("air_yds", 0.0)) for g in l5_games)
+                tot_tgt = sum(l5_tgts)
+                adot = round(tot_air / tot_tgt, 1) if (tot_tgt >= 10 and tot_air != 0.0) else None
 
                 if has_tgts:
                     catch_pct = int(round(100.0 * sum(l5_recs) / sum(l5_tgts)))
@@ -942,16 +1118,46 @@ class GameLogEngine:
                         else:
                             pos_tags.append(f"Skewed Avg ({l5_tgt_max}T)")
 
-                    # 2. Target-Floor Check on Receptions Overs
-                    if stat_key == "REC" and side_l == "over" and l5_tgt_med < (line * 1.15):
-                        score_delta -= 8
-                        if ev_pct < 6.5 and l2_tgt_avg < (line * 1.35):
+                    # 2. V2.9 Tuned Target-Floor Gate on Rec Overs (1.30x line)
+                    if stat_key == "REC" and side_l == "over" and l5_tgt_med < (line * 1.30):
+                        score_delta -= 10
+                        if ev_pct < 6.5 and l2_tgt_avg < (line * 1.45):
                             downgrade(
                                 f"Low target floor (L5 Med {l5_tgt_med:g}T for O{line:g} Rec)",
                                 f"Low Tgt ({l5_tgt_med:g}M)",
                             )
+                        else:
+                            warn_tags.append(f"Low Tgt ({l5_tgt_med:g}M)")
 
-                # 3. Target Share, aDOT, WOPR, & Snap % (from nflverse)
+                    # 3. V2.9 Low-Line (<= 2.5) Part-Time Snap / Cold-Target Gate on Rec Overs
+                    if stat_key == "REC" and side_l == "over" and line <= 2.5:
+                        low_snaps = (s5 > 0.0 and s5 < 55.0)
+                        cold_l2 = (l2_tgt_avg <= 2.0)
+                        if low_snaps or cold_l2:
+                            score_delta -= 8
+                            lbl_short = f"Low Snap {int(round(s5))}%" if low_snaps else f"L2 {l2_tgt_avg:g}T"
+                            if ev_pct < 7.0:
+                                downgrade(
+                                    f"Low-volume WR3 trap (L2 {l2_tgt_avg:g}T, Snaps {s5:.0f}% on O{line:g} Rec)",
+                                    lbl_short,
+                                )
+                            else:
+                                warn_tags.append(lbl_short)
+
+                    # 4. V2.9 Rec Under L2 Target-Surge Protection (short-aDOT volume landmine)
+                    if stat_key == "REC" and side_l == "under" and l2_tgt_avg >= (line * 1.65):
+                        short_route = (adot is None or adot <= 10.5)
+                        if short_route:
+                            score_delta -= 7
+                            if ev_pct < 6.0:
+                                downgrade(
+                                    f"High L2 target volume ({l2_tgt_avg:g}T/g on U{line:g} Rec)",
+                                    f"L2 {l2_tgt_avg:g}T Vol",
+                                )
+                            else:
+                                warn_tags.append(f"L2 {l2_tgt_avg:g}T Vol")
+
+                # 5. Target Share (L2 vs L5)
                 tsh_l5 = [float(g["tgt_sh"]) for g in l5_games if g.get("tgt_sh", 0) > 0]
                 tsh_l2 = [float(g["tgt_sh"]) for g in l2_games if g.get("tgt_sh", 0) > 0]
                 if tsh_l5:
@@ -971,16 +1177,14 @@ class GameLogEngine:
                         score_delta -= 6
                         warn_tags.append(f"TgtSh ↓{int(round(l2_tsh))}%")
 
-                tot_air = sum(float(g.get("air_yds", 0.0)) for g in l5_games)
-                tot_tgt = sum(l5_tgts)
-                if tot_tgt >= 10 and tot_air != 0.0:
-                    adot = round(tot_air / tot_tgt, 1)
+                # 6. V2.9 Tuned aDOT Asymmetry
+                if adot is not None:
                     deep_bits.append(f"aDOT {adot:.1f}")
                     if stat_key == "REC":
                         if adot >= 13.0:
                             if side_l == "over":
-                                score_delta -= 6
-                                if ev_pct < 6.0:
+                                score_delta -= 7
+                                if ev_pct < 6.5:
                                     downgrade(f"High aDOT ({adot:.1f} yds — low catch-rate floor on Rec Over)", f"High aDOT {adot:.1f}")
                                 else:
                                     warn_tags.append(f"High aDOT {adot:.1f}")
@@ -992,8 +1196,10 @@ class GameLogEngine:
                                 score_delta += 4
                                 pos_tags.append(f"aDOT {adot:.1f}")
                             else:
-                                score_delta -= 4
+                                score_delta -= 6
+                                warn_tags.append(f"Low aDOT {adot:.1f}")
 
+                # 7. WOPR on Rec Yards
                 wopr_l5 = [float(g["wopr"]) for g in l5_games if g.get("wopr", 0) > 0]
                 if wopr_l5:
                     avg_wopr = round(sum(wopr_l5) / len(wopr_l5), 2)
@@ -1022,12 +1228,8 @@ class GameLogEngine:
                 l2_str = f"L2 {l2_py}Y"
                 deep_bits.append(f"L5 {l5_vals} · {l2_str}")
 
-            # 4. NFL Snap Count % Shift (L2 vs L5)
-            snaps_l5 = [float(g["snap_pct"]) for g in l5_games if g.get("snap_pct", 0) > 0]
-            snaps_l2 = [float(g["snap_pct"]) for g in l2_games if g.get("snap_pct", 0) > 0]
+            # 8. NFL Snap Count % Shift (L2 vs L5)
             if len(snaps_l5) >= 3 and len(snaps_l2) >= 2:
-                s5 = round(sum(snaps_l5) / len(snaps_l5), 1)
-                s2 = round(sum(snaps_l2) / len(snaps_l2), 1)
                 s_diff = round(s2 - s5, 1)
                 deep_bits.append(f"Snaps L5 {s5:.0f}% (L2 {s2:.0f}%)")
                 if s_diff >= 15.0:
@@ -1053,7 +1255,7 @@ class GameLogEngine:
                 compact_floor += f" · {l2_str}"
 
         # ==============================================================
-        # NBA V2.8: MINUTES-SHIFT, SHOT-VOLUME SHIFT, TS% REGRESSION, SKEW
+        # NBA V2.9: MINUTES-SHIFT, TUNED SHOT-VOL, TS% REGRESSION, SKEW
         # ==============================================================
         elif sport_l == "nba":
             l10_mins = [float(g.get("min", 0.0)) for g in l10_games if g.get("min", 0.0) > 0]
@@ -1091,7 +1293,7 @@ class GameLogEngine:
                         score_delta += 6
                         pos_tags.append(f"Min ↓L3 {l3_mpg:.0f}m")
 
-            # 1. V2.8 Shot-Volume Shift (L3 vs L10 TSA = FGA + 0.44*FTA)
+            # 1. V2.9 Tuned Shot-Volume Shift (+18% Under trigger / -22% Over trigger)
             if stat_key in ("PTS", "PRA", "P+R", "P+A", "3PM") and len(l10_games) >= 6:
                 l10_tsa = [float(g.get("tsa", 0.0)) for g in l10_games if g.get("tsa", 0.0) > 0]
                 l3_tsa = [float(g.get("tsa", 0.0)) for g in valid_games[:3] if g.get("tsa", 0.0) > 0]
@@ -1100,7 +1302,7 @@ class GameLogEngine:
                     avg_tsa3 = sum(l3_tsa) / 3.0
                     vol_pct = round(100.0 * (avg_tsa3 - avg_tsa10) / avg_tsa10, 1) if avg_tsa10 > 0 else 0.0
                     deep_bits.append(f"ShotVol L3 {avg_tsa3:.1f} vs L10 {avg_tsa10:.1f} ({vol_pct:+.0f}%)")
-                    if vol_pct >= 22.0 and (avg_tsa3 - avg_tsa10) >= 2.2:
+                    if vol_pct >= 18.0 and (avg_tsa3 - avg_tsa10) >= 2.0:
                         if side_l == "under":
                             score_delta -= 10
                             if ev_pct < 7.0:
@@ -1110,7 +1312,7 @@ class GameLogEngine:
                                 )
                             else:
                                 warn_tags.append(f"Vol ↑{int(round(vol_pct))}%")
-                        else:
+                        elif vol_pct >= 22.0:
                             score_delta += 6
                             pos_tags.append(f"Vol ↑{int(round(vol_pct))}%")
                     elif vol_pct <= -22.0 and (avg_tsa10 - avg_tsa3) >= 2.2:
@@ -1127,12 +1329,12 @@ class GameLogEngine:
                             score_delta += 5
                             pos_tags.append(f"Vol ↓{int(round(abs(vol_pct)))}%")
 
-                    # 2. V2.8 Shooting Regression Trap (L3 TS% vs L10 TS% on steady volume)
+                    # 2. V2.9 Shooting Regression Trap (lowered to 30 L10 / 12 L3 TSA for role wings)
                     sum_pts10 = sum(float(g.get("PTS", 0.0)) for g in l10_games)
                     sum_tsa10 = sum(float(g.get("tsa", 0.0)) for g in l10_games)
                     sum_pts3 = sum(float(g.get("PTS", 0.0)) for g in valid_games[:3])
                     sum_tsa3 = sum(float(g.get("tsa", 0.0)) for g in valid_games[:3])
-                    if sum_tsa10 >= 40.0 and sum_tsa3 >= 15.0:
+                    if sum_tsa10 >= 30.0 and sum_tsa3 >= 12.0:
                         ts10 = sum_pts10 / (2.0 * sum_tsa10)
                         ts3 = sum_pts3 / (2.0 * sum_tsa3)
                         ts_diff = ts3 - ts10
@@ -1172,7 +1374,7 @@ class GameLogEngine:
                         score_delta -= 6
                         warn_tags.append(f"{int(round(max_v))} Spike")
 
-            # 4. V2.7 Low-Integer Under Median Cushion & 32+ MPG Starter Guardrail
+            # 4. V2.9 Low-Integer Under Median Cushion, <=2.5 Hook Buffer, & 32+ MPG Starter Gate
             if side_l == "under" and line <= 4.5:
                 if margin <= 0.0 and l10_pct < 60:
                     score_delta -= 10
@@ -1183,6 +1385,11 @@ class GameLogEngine:
                         )
                 elif margin < 0.5 and l10_pct < 60:
                     score_delta -= 5
+
+                if line <= 2.5 and margin < 0.5 and l10_pct < 65 and ev_pct < 6.0:
+                    score_delta -= 6
+                    if "Thin U" not in " ".join(warn_tags):
+                        warn_tags.append(f"Tight U{line:g}")
 
                 non_blowout = (spread_val is None) or (abs(float(spread_val)) < 8.0)
                 if l10_mpg >= 32.0 and non_blowout:
@@ -1199,7 +1406,7 @@ class GameLogEngine:
                 compact_floor += f" · {min_str}"
 
         # ==============================================================
-        # NHL V2.8: PP1 TOI BOOST & L3-VS-L10 TOI-SHIFT GATE
+        # NHL V2.9: PP1 TOI BOOST & L3-VS-L10 TOI-SHIFT GATE
         # ==============================================================
         elif sport_l == "nhl":
             if stat_key == "SOG":
