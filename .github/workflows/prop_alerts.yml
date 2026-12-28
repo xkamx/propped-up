@@ -1,9 +1,9 @@
-name: Compounding Prop Scanner V2.6
+name: Compounding Prop Scanner V2.9
 
 on:
   schedule:
-    # Offset past :00/:15/:30/:45 to avoid GitHub cron congestion & catch :30 NBA drops
-    - cron: "2,17,32,47 * * * *"
+    # Active hours only (~9/10 AM - 11 PM ET across EST/EDT), offset past :00/:15/:30/:45
+    - cron: "2,17,32,47 0-4,14-23 * * *"
   workflow_dispatch:
     inputs:
       force_run:
@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   scan:
@@ -52,7 +52,10 @@ jobs:
           restore-keys: |
             scanner-state-
 
-      - name: Run Prop Scanner V2.6
+      - name: Preserve Git-managed active card (if stored in state/)
+        run: git checkout HEAD -- state/active_card.json 2>/dev/null || true
+
+      - name: Run Prop Scanner V2.9
         env:
           PROPLINE_API_KEY: ${{ secrets.PROPLINE_API_KEY }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
@@ -63,3 +66,25 @@ jobs:
           FORCE_RUN: ${{ inputs.force_run || 'false' }}
           TEST_PING: ${{ inputs.send_test_notification || 'false' }}
         run: python scanner.py
+
+      - name: Publish deep scan log to run summary
+        if: always()
+        run: |
+          if [ -f state/last_scan.txt ]; then
+            echo '```text' >> "$GITHUB_STEP_SUMMARY"
+            cat state/last_scan.txt >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Commit CLV logs when updated
+        run: |
+          if [ -f state/paper_clv_log.json ] || [ -f state/clv_log.json ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -f state/paper_clv_log.json state/clv_log.json 2>/dev/null || true
+            if ! git diff --cached --quiet; then
+              git commit -m "chore: update CLV logs [skip ci]"
+              git pull --rebase --autostash origin "${{ github.ref_name }}"
+              git push origin "HEAD:${{ github.ref_name }}"
+            fi
+          fi
