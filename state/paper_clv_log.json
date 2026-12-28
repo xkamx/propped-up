@@ -1,0 +1,41 @@
+{
+  "1030393|player_rebounds|Kris Dunn|2.5|under|fanduel": {
+    "event_id": "1030393",
+    "date": "2026-12-28",
+    "sport": "nba",
+    "matchup": "MIN@DEN",
+    "player": "Kris Dunn",
+    "player_norm": "kris dunn",
+    "market": "player_rebounds",
+    "market_label": "Reb",
+    "side": "under",
+    "point": 2.5,
+    "book": "FanDuel",
+    "tier": "YELLOW",
+    "downgraded": true,
+    "mute_push": true,
+    "short_warns": [
+      "Wide Mkt 10%",
+      "Q/D Glass Watch: R",
+      "B2B"
+    ],
+    "v2_score": 55,
+    "dispersion": 0.1049,
+    "is_lockable": false,
+    "lock_mode": "HOLD_QD",
+    "alert_at_et": "2026-12-28 17:47:25 ET",
+    "hours_before_tip_alerted": 4.71,
+    "alert_price": 134,
+    "alert_ev_pct": 5.0,
+    "alert_fair_p": 0.4487,
+    "alert_fair_am": "+123",
+    "closed": false,
+    "closing_captured_at_et": null,
+    "minutes_to_tip_close": null,
+    "closing_fair_side_prob": null,
+    "closing_fair_side_am": null,
+    "closing_book_price": null,
+    "clv_edge_pct": null,
+    "beat_close": null
+  }
+}
