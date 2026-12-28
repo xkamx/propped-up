@@ -37,5 +37,42 @@
     "closing_book_price": null,
     "clv_edge_pct": null,
     "beat_close": null
+  },
+  "1028836|player_assists|Jakob Poeltl|1.5|under|draftkings": {
+    "event_id": "1028836",
+    "date": "2026-12-28",
+    "sport": "nba",
+    "matchup": "NOP@TOR",
+    "player": "Jakob Poeltl",
+    "player_norm": "jakob poeltl",
+    "market": "player_assists",
+    "market_label": "Ast",
+    "side": "under",
+    "point": 1.5,
+    "book": "DraftKings",
+    "tier": "YELLOW",
+    "downgraded": true,
+    "mute_push": false,
+    "short_warns": [
+      "Wide Mkt 10%"
+    ],
+    "v2_score": 68,
+    "dispersion": 0.0965,
+    "is_lockable": true,
+    "lock_mode": "LOCKABLE",
+    "alert_at_et": "2026-12-28 18:02:22 ET",
+    "hours_before_tip_alerted": 1.46,
+    "alert_price": 112,
+    "alert_ev_pct": 6.0,
+    "alert_fair_p": 0.5,
+    "alert_fair_am": "-100",
+    "closed": false,
+    "closing_captured_at_et": null,
+    "minutes_to_tip_close": null,
+    "closing_fair_side_prob": null,
+    "closing_fair_side_am": null,
+    "closing_book_price": null,
+    "clv_edge_pct": null,
+    "beat_close": null
   }
 }
