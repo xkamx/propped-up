@@ -332,5 +332,43 @@
     "closing_book_price": null,
     "clv_edge_pct": null,
     "beat_close": null
+  },
+  "1032462|player_assists|Dennis Schroder|4.5|under|fanduel": {
+    "event_id": "1032462",
+    "date": "2026-12-29",
+    "sport": "nba",
+    "matchup": "ORL@CHA",
+    "player": "Dennis Schroder",
+    "player_norm": "dennis schroder",
+    "market": "player_assists",
+    "market_label": "Ast",
+    "side": "under",
+    "point": 4.5,
+    "book": "FanDuel",
+    "tier": "YELLOW",
+    "downgraded": true,
+    "mute_push": true,
+    "short_warns": [
+      "Min \u2191L3 31m",
+      "Ast Vac"
+    ],
+    "v2_score": 51,
+    "dispersion": 0.0836,
+    "is_lockable": true,
+    "lock_mode": "LOCKABLE",
+    "alert_at_et": "2026-12-29 17:17:37 ET",
+    "hours_before_tip_alerted": 1.71,
+    "alert_price": 124,
+    "alert_ev_pct": 4.1,
+    "alert_fair_p": 0.4646,
+    "alert_fair_am": "+115",
+    "closed": false,
+    "closing_captured_at_et": null,
+    "minutes_to_tip_close": null,
+    "closing_fair_side_prob": null,
+    "closing_fair_side_am": null,
+    "closing_book_price": null,
+    "clv_edge_pct": null,
+    "beat_close": null
   }
 }
