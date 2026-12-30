@@ -482,5 +482,42 @@
     "closing_book_price": null,
     "clv_edge_pct": null,
     "beat_close": null
+  },
+  "1031041|player_threes|Damian Lillard|2.5|under|fanduel": {
+    "event_id": "1031041",
+    "date": "2026-12-29",
+    "sport": "nba",
+    "matchup": "BKN@POR",
+    "player": "Damian Lillard",
+    "player_norm": "damian lillard",
+    "market": "player_threes",
+    "market_label": "3PM",
+    "side": "under",
+    "point": 2.5,
+    "book": "FanDuel",
+    "tier": "YELLOW",
+    "downgraded": true,
+    "mute_push": false,
+    "short_warns": [
+      "Wide Mkt 13%"
+    ],
+    "v2_score": 73,
+    "dispersion": 0.1277,
+    "is_lockable": true,
+    "lock_mode": "LOCKABLE",
+    "alert_at_et": "2026-12-29 20:32:28 ET",
+    "hours_before_tip_alerted": 1.46,
+    "alert_price": 118,
+    "alert_ev_pct": 6.8,
+    "alert_fair_p": 0.4899,
+    "alert_fair_am": "+104",
+    "closed": false,
+    "closing_captured_at_et": null,
+    "minutes_to_tip_close": null,
+    "closing_fair_side_prob": null,
+    "closing_fair_side_am": null,
+    "closing_book_price": null,
+    "clv_edge_pct": null,
+    "beat_close": null
   }
 }
