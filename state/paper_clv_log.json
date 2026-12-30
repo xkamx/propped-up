@@ -557,5 +557,42 @@
     "closing_book_price": null,
     "clv_edge_pct": null,
     "beat_close": null
+  },
+  "1032290|player_assists|Alperen Sengun|6.5|over|draftkings": {
+    "event_id": "1032290",
+    "date": "2026-12-29",
+    "sport": "nba",
+    "matchup": "HOU@LAL",
+    "player": "Alperen Sengun",
+    "player_norm": "alperen sengun",
+    "market": "player_assists",
+    "market_label": "Ast",
+    "side": "over",
+    "point": 6.5,
+    "book": "DraftKings",
+    "tier": "YELLOW",
+    "downgraded": true,
+    "mute_push": false,
+    "short_warns": [
+      "Wide Mkt 11%"
+    ],
+    "v2_score": 78,
+    "dispersion": 0.1074,
+    "is_lockable": true,
+    "lock_mode": "LOCKABLE",
+    "alert_at_et": "2026-12-29 21:17:31 ET",
+    "hours_before_tip_alerted": 1.21,
+    "alert_price": 108,
+    "alert_ev_pct": 4.4,
+    "alert_fair_p": 0.502,
+    "alert_fair_am": "-101",
+    "closed": false,
+    "closing_captured_at_et": null,
+    "minutes_to_tip_close": null,
+    "closing_fair_side_prob": null,
+    "closing_fair_side_am": null,
+    "closing_book_price": null,
+    "clv_edge_pct": null,
+    "beat_close": null
   }
 }
