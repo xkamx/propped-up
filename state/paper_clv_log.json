@@ -631,5 +631,42 @@
     "closing_book_price": null,
     "clv_edge_pct": null,
     "beat_close": null
+  },
+  "1032290|player_rebounds_assists|Austin Reaves|8.5|under|fanduel": {
+    "event_id": "1032290",
+    "date": "2026-12-29",
+    "sport": "nba",
+    "matchup": "HOU@LAL",
+    "player": "Austin Reaves",
+    "player_norm": "austin reaves",
+    "market": "player_rebounds_assists",
+    "market_label": "R+A",
+    "side": "under",
+    "point": 8.5,
+    "book": "FanDuel",
+    "tier": "YELLOW",
+    "downgraded": true,
+    "mute_push": true,
+    "short_warns": [
+      "Weak 2/10"
+    ],
+    "v2_score": 50,
+    "dispersion": 0.0745,
+    "is_lockable": true,
+    "lock_mode": "LOCKABLE",
+    "alert_at_et": "2026-12-29 22:02:29 ET",
+    "hours_before_tip_alerted": 0.46,
+    "alert_price": 112,
+    "alert_ev_pct": 3.2,
+    "alert_fair_p": 0.4866,
+    "alert_fair_am": "+106",
+    "closed": false,
+    "closing_captured_at_et": null,
+    "minutes_to_tip_close": null,
+    "closing_fair_side_prob": null,
+    "closing_fair_side_am": null,
+    "closing_book_price": null,
+    "clv_edge_pct": null,
+    "beat_close": null
   }
 }
