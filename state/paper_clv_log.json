@@ -445,5 +445,42 @@
     "closing_book_price": -105,
     "clv_edge_pct": 3.23,
     "beat_close": true
+  },
+  "1031041|player_assists|Donovan Clingan|1.5|under|draftkings": {
+    "event_id": "1031041",
+    "date": "2026-12-29",
+    "sport": "nba",
+    "matchup": "BKN@POR",
+    "player": "Donovan Clingan",
+    "player_norm": "donovan clingan",
+    "market": "player_assists",
+    "market_label": "Ast",
+    "side": "under",
+    "point": 1.5,
+    "book": "DraftKings",
+    "tier": "YELLOW",
+    "downgraded": true,
+    "mute_push": true,
+    "short_warns": [
+      "Thin U (Med 1.5)"
+    ],
+    "v2_score": 66,
+    "dispersion": 0.0723,
+    "is_lockable": true,
+    "lock_mode": "LOCKABLE",
+    "alert_at_et": "2026-12-29 20:17:50 ET",
+    "hours_before_tip_alerted": 1.7,
+    "alert_price": 117,
+    "alert_ev_pct": 4.1,
+    "alert_fair_p": 0.4797,
+    "alert_fair_am": "+108",
+    "closed": false,
+    "closing_captured_at_et": null,
+    "minutes_to_tip_close": null,
+    "closing_fair_side_prob": null,
+    "closing_fair_side_am": null,
+    "closing_book_price": null,
+    "clv_edge_pct": null,
+    "beat_close": null
   }
 }
