@@ -778,5 +778,43 @@
     "closing_book_price": null,
     "clv_edge_pct": null,
     "beat_close": null
+  },
+  "1036385|player_threes|VJ Edgecombe|1.5|under|draftkings": {
+    "event_id": "1036385",
+    "date": "2026-12-30",
+    "sport": "nba",
+    "matchup": "PHI@PHX",
+    "player": "VJ Edgecombe",
+    "player_norm": "vj edgecombe",
+    "market": "player_threes",
+    "market_label": "3PM",
+    "side": "under",
+    "point": 1.5,
+    "book": "DraftKings",
+    "tier": "YELLOW",
+    "downgraded": true,
+    "mute_push": false,
+    "short_warns": [
+      "High-Min U (34m)",
+      "3PM Var"
+    ],
+    "v2_score": 72,
+    "dispersion": 0.0719,
+    "is_lockable": true,
+    "lock_mode": "LOCKABLE",
+    "alert_at_et": "2026-12-30 15:32:28 ET",
+    "hours_before_tip_alerted": 5.46,
+    "alert_price": 109,
+    "alert_ev_pct": 3.9,
+    "alert_fair_p": 0.497,
+    "alert_fair_am": "+101",
+    "closed": false,
+    "closing_captured_at_et": null,
+    "minutes_to_tip_close": null,
+    "closing_fair_side_prob": null,
+    "closing_fair_side_am": null,
+    "closing_book_price": null,
+    "clv_edge_pct": null,
+    "beat_close": null
   }
 }
