@@ -933,5 +933,42 @@
     "closing_book_price": null,
     "clv_edge_pct": null,
     "beat_close": null
+  },
+  "1035202|player_assists|RJ Barrett|4.5|over|draftkings": {
+    "event_id": "1035202",
+    "date": "2026-12-30",
+    "sport": "nba",
+    "matchup": "WAS@TOR",
+    "player": "RJ Barrett",
+    "player_norm": "rj barrett",
+    "market": "player_assists",
+    "market_label": "Ast",
+    "side": "over",
+    "point": 4.5,
+    "book": "DraftKings",
+    "tier": "YELLOW",
+    "downgraded": false,
+    "mute_push": false,
+    "short_warns": [
+      "Spread -9"
+    ],
+    "v2_score": 71,
+    "dispersion": 0.065,
+    "is_lockable": true,
+    "lock_mode": "LOCKABLE",
+    "alert_at_et": "2026-12-30 17:17:33 ET",
+    "hours_before_tip_alerted": 2.21,
+    "alert_price": -109,
+    "alert_ev_pct": 2.1,
+    "alert_fair_p": 0.5323,
+    "alert_fair_am": "-114",
+    "closed": false,
+    "closing_captured_at_et": null,
+    "minutes_to_tip_close": null,
+    "closing_fair_side_prob": null,
+    "closing_fair_side_am": null,
+    "closing_book_price": null,
+    "clv_edge_pct": null,
+    "beat_close": null
   }
 }
