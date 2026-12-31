@@ -845,14 +845,14 @@
     "alert_ev_pct": 10.0,
     "alert_fair_p": 0.5,
     "alert_fair_am": "-100",
-    "closed": false,
-    "closing_captured_at_et": null,
-    "minutes_to_tip_close": null,
-    "closing_fair_side_prob": null,
-    "closing_fair_side_am": null,
-    "closing_book_price": null,
-    "clv_edge_pct": null,
-    "beat_close": null
+    "closed": true,
+    "closing_captured_at_et": "2026-12-30 19:47:22 ET",
+    "minutes_to_tip_close": 12.6,
+    "closing_fair_side_prob": 0.4459,
+    "closing_fair_side_am": "+124",
+    "closing_book_price": 111,
+    "clv_edge_pct": -0.86,
+    "beat_close": false
   },
   "1036379|player_assists|Amen Thompson|4.5|over|draftkings": {
     "event_id": "1036379",
