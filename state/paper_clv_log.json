@@ -808,14 +808,14 @@
     "alert_ev_pct": 3.9,
     "alert_fair_p": 0.497,
     "alert_fair_am": "+101",
-    "closed": false,
-    "closing_captured_at_et": null,
-    "minutes_to_tip_close": null,
-    "closing_fair_side_prob": null,
-    "closing_fair_side_am": null,
-    "closing_book_price": null,
-    "clv_edge_pct": null,
-    "beat_close": null
+    "closed": true,
+    "closing_captured_at_et": "2026-12-30 20:47:32 ET",
+    "minutes_to_tip_close": 12.5,
+    "closing_fair_side_prob": 0.4889,
+    "closing_fair_side_am": "+105",
+    "closing_book_price": -103,
+    "clv_edge_pct": 1.05,
+    "beat_close": true
   },
   "1035203|player_rebounds_assists|Isaac Okoro|3.5|under|draftkings": {
     "event_id": "1035203",
@@ -1403,13 +1403,13 @@
     "alert_ev_pct": 4.3,
     "alert_fair_p": 0.4362,
     "alert_fair_am": "+129",
-    "closed": false,
-    "closing_captured_at_et": null,
-    "minutes_to_tip_close": null,
-    "closing_fair_side_prob": null,
-    "closing_fair_side_am": null,
-    "closing_book_price": null,
-    "clv_edge_pct": null,
-    "beat_close": null
+    "closed": true,
+    "closing_captured_at_et": "2026-12-30 20:47:32 ET",
+    "minutes_to_tip_close": 12.5,
+    "closing_fair_side_prob": 0.4362,
+    "closing_fair_side_am": "+129",
+    "closing_book_price": 138,
+    "clv_edge_pct": 1.78,
+    "beat_close": true
   }
 }
