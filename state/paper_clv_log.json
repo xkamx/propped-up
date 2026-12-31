@@ -1733,13 +1733,13 @@
     "alert_ev_pct": 3.0,
     "alert_fair_p": 0.5203,
     "alert_fair_am": "-108",
-    "closed": false,
-    "closing_captured_at_et": null,
-    "minutes_to_tip_close": null,
-    "closing_fair_side_prob": null,
-    "closing_fair_side_am": null,
-    "closing_book_price": null,
-    "clv_edge_pct": null,
-    "beat_close": null
+    "closed": true,
+    "closing_captured_at_et": "2026-12-31 13:47:28 ET",
+    "minutes_to_tip_close": 12.5,
+    "closing_fair_side_prob": 0.4677,
+    "closing_fair_side_am": "+114",
+    "closing_book_price": 100,
+    "clv_edge_pct": -3.72,
+    "beat_close": false
   }
 }
