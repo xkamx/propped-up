@@ -2040,5 +2040,43 @@
     "closing_book_price": null,
     "clv_edge_pct": null,
     "beat_close": null
+  },
+  "1044668|player_rebounds|Oso Ighodaro|4.5|over|draftkings": {
+    "event_id": "1044668",
+    "date": "2026-12-31",
+    "sport": "nba",
+    "matchup": "NYK@PHX",
+    "player": "Oso Ighodaro",
+    "player_norm": "oso ighodaro",
+    "market": "player_rebounds",
+    "market_label": "Reb",
+    "side": "over",
+    "point": 4.5,
+    "book": "DraftKings",
+    "tier": "YELLOW",
+    "downgraded": true,
+    "mute_push": true,
+    "short_warns": [
+      "9 Spike",
+      "Wide Mkt 13%"
+    ],
+    "v2_score": 58,
+    "dispersion": 0.1312,
+    "is_lockable": true,
+    "lock_mode": "LOCKABLE",
+    "alert_at_et": "2026-12-31 20:32:22 ET",
+    "hours_before_tip_alerted": 0.46,
+    "alert_price": 117,
+    "alert_ev_pct": 6.4,
+    "alert_fair_p": 0.4905,
+    "alert_fair_am": "+104",
+    "closed": false,
+    "closing_captured_at_et": null,
+    "minutes_to_tip_close": null,
+    "closing_fair_side_prob": null,
+    "closing_fair_side_am": null,
+    "closing_book_price": null,
+    "clv_edge_pct": null,
+    "beat_close": null
   }
 }
