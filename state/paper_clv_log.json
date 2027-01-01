@@ -2153,5 +2153,42 @@
     "closing_book_price": null,
     "clv_edge_pct": null,
     "beat_close": null
+  },
+  "1110591|player_shots_on_goal|Evgeni Malkin|1.5|under|draftkings": {
+    "event_id": "1110591",
+    "date": "2027-01-01",
+    "sport": "nhl",
+    "matchup": "MIN@PIT",
+    "player": "Evgeni Malkin",
+    "player_norm": "evgeni malkin",
+    "market": "player_shots_on_goal",
+    "market_label": "SOG",
+    "side": "under",
+    "point": 1.5,
+    "book": "DraftKings",
+    "tier": "YELLOW",
+    "downgraded": true,
+    "mute_push": true,
+    "short_warns": [
+      "Wide Mkt 11%"
+    ],
+    "v2_score": 67,
+    "dispersion": 0.1149,
+    "is_lockable": true,
+    "lock_mode": "LOCKABLE",
+    "alert_at_et": "2027-01-01 15:32:27 ET",
+    "hours_before_tip_alerted": 2.46,
+    "alert_price": 135,
+    "alert_ev_pct": 4.0,
+    "alert_fair_p": 0.4425,
+    "alert_fair_am": "+126",
+    "closed": false,
+    "closing_captured_at_et": null,
+    "minutes_to_tip_close": null,
+    "closing_fair_side_prob": null,
+    "closing_fair_side_am": null,
+    "closing_book_price": null,
+    "clv_edge_pct": null,
+    "beat_close": null
   }
 }
