@@ -2865,14 +2865,14 @@
     "alert_ev_pct": 3.8,
     "alert_fair_p": 0.519,
     "alert_fair_am": "-108",
-    "closed": false,
-    "closing_captured_at_et": null,
-    "minutes_to_tip_close": null,
-    "closing_fair_side_prob": null,
-    "closing_fair_side_am": null,
-    "closing_book_price": null,
-    "clv_edge_pct": null,
-    "beat_close": null
+    "closed": true,
+    "closing_captured_at_et": "2027-01-01 21:17:16 ET",
+    "minutes_to_tip_close": 12.7,
+    "closing_fair_side_prob": 0.4932,
+    "closing_fair_side_am": "+103",
+    "closing_book_price": -104,
+    "clv_edge_pct": -0.68,
+    "beat_close": false
   },
   "1054283|player_rebounds|Keyonte George|3.5|over|draftkings": {
     "event_id": "1054283",
@@ -2904,13 +2904,13 @@
     "alert_ev_pct": 2.0,
     "alert_fair_p": 0.5025,
     "alert_fair_am": "-101",
-    "closed": false,
-    "closing_captured_at_et": null,
-    "minutes_to_tip_close": null,
-    "closing_fair_side_prob": null,
-    "closing_fair_side_am": null,
-    "closing_book_price": null,
-    "clv_edge_pct": null,
-    "beat_close": null
+    "closed": true,
+    "closing_captured_at_et": "2027-01-01 21:17:16 ET",
+    "minutes_to_tip_close": 12.7,
+    "closing_fair_side_prob": 0.5,
+    "closing_fair_side_am": "-100",
+    "closing_book_price": -110,
+    "clv_edge_pct": 0.74,
+    "beat_close": true
   }
 }
